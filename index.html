@@ -186,6 +186,11 @@
     font-weight:500;
   }
   .logout:hover{ background:rgba(255,255,255,0.22); }
+  .topbar-actions{ display:flex; gap:8px; margin-left:auto; }
+  .help-section{ margin-top:16px; }
+  .help-section h4{ font-size:14.5px; color:var(--navy); margin:0 0 6px; }
+  .help-section ul{ margin:0; padding-left:20px; }
+  .help-section li{ font-size:13.5px; line-height:1.7; margin-bottom:4px; }
   .tabs{
     display:flex;
     gap:6px;
@@ -511,7 +516,103 @@
 
 <script>
   // =========================================================
-  // 状態（メモリ内のみ。リロードすると消えます＝プロトタイプ用）
+  // 設定値
+  // =========================================================
+  const TEACHER_PASSWORD_MIN_LENGTH = 8;
+  const STUDENT_PASSWORD_MIN_LENGTH = 4;
+  const REGISTRATION_WINDOW_MINUTES = 60;
+
+  const HELP_CONTENT = {
+    teacher: {
+      title: '使い方（先生用）',
+      sections: [
+        {
+          heading: 'はじめに準備すること',
+          items: [
+            '「生徒管理」タブで、生徒を追加します（名前を空欄にすると出席番号だけで管理できます）。',
+            '「生徒用の接続コード」で接続コードを発行し、「コピーする」で生徒に配ります。',
+            '「生徒のパスワード登録受付」で「受付を始める」を押すと、生徒が自分のパスワードを決められるようになります。受付は' + REGISTRATION_WINDOW_MINUTES + '分たつと自動で終わります。授業中など、先生が見ている時間に行ってください。',
+          ],
+        },
+        {
+          heading: '授業をつくる',
+          items: [
+            '「授業を作成」タブで、日付・タイトル・発問を入力して保存します。',
+            '「今すぐ生徒に公開する」にチェックを入れると、保存した瞬間から生徒が回答できます。あとから「授業一覧」で公開・非公開を切り替えられます。',
+            'テーマを選んでおくと、あとで生徒の成長をテーマごとにふりかえれます。',
+          ],
+        },
+        {
+          heading: '回答を見る・評価する',
+          items: [
+            '「授業一覧」で「回答を見る・評価する」を押すと、クラス全員の提出状況が見られます。',
+            '回答には評価（1〜10）・いいね・コメントをつけて「保存」を押します。',
+            '「生徒管理」の「テーマ」「評価まとめ」で、生徒ごとの記録をまとめて見られます。',
+          ],
+        },
+        {
+          heading: '授業を削除する',
+          items: [
+            '「削除」した授業は「削除した授業」から元に戻せます。',
+            '「完全に削除」すると、その授業への生徒の回答も一緒に消え、元に戻せません。',
+          ],
+        },
+        {
+          heading: '生徒がパスワードを忘れたとき',
+          items: [
+            '「パスワードをリセット」を押し、登録受付を始めてから、生徒にもう一度パスワードを決めてもらいます。',
+            'または「パスワードを指定する」で先生が新しいパスワードを決めて、生徒に伝えます。',
+          ],
+        },
+        {
+          heading: '先生がログインできないとき',
+          items: [
+            'パスワードを何度も間違えると、5分間ログインできなくなります。すぐに解除したいときは、スプレッドシートのメニュー「学習交流シート」→「先生ログインのロックを解除」を選んでください。',
+            '先生のパスワードを忘れたときは、同じメニューの「先生のパスワードをリセット」を選び、すぐにアプリを開いて新しいパスワードを設定してください。',
+          ],
+        },
+        {
+          heading: '安全に使うために',
+          items: [
+            'スプレッドシートは誰にも共有しないでください（共有設定は「制限付き」のまま）。共有しなくてもアプリは動きます。',
+            '接続コードを校外に出さないでください。漏れたときは「接続コードを再発行」を押してください。',
+            'Googleアカウントには2段階認証を設定してください。',
+          ],
+        },
+      ],
+    },
+    student: {
+      title: 'つかいかた',
+      sections: [
+        {
+          heading: 'ふりかえりを書く',
+          items: [
+            '「授業」タブで、授業の「回答する」をおします。',
+            '先生の発問を読んで、自分の考えを書き、「送信する」をおします。',
+            '送ったあとも「回答を見る・直す」から、何度でも書き直せます。',
+          ],
+        },
+        {
+          heading: 'きろくを見る',
+          items: [
+            '「きろくを見る」タブで、これまでに書いたふりかえりが見られます。',
+            '「開く」をおすと、自分の回答と、先生からの評価・いいね・コメントが見られます。',
+          ],
+        },
+        {
+          heading: 'パスワードのこと',
+          items: [
+            'パスワードは、ほかの人に教えないようにしましょう。',
+            'パスワードをわすれたときは、先生に伝えてください。',
+            '使いおわったら、右上の「ログアウト」をおしましょう。',
+          ],
+        },
+      ],
+    },
+  };
+
+  // =========================================================
+  // 状態（メモリ内のみ。リロードすると消えます）
   // =========================================================
   const state = {
     apiUrl: '',
@@ -526,7 +627,7 @@
     hasTeacherPassword: true,
     showStudentCodeInput: false,
 
-    // 生徒ログインのステップ： selectName -> setPassword(初回) または enterPassword(以降)
+    // 生徒ログインのステップ： selectName -> setPassword(初回) / registrationClosed(初回・受付外) / enterPassword(以降)
     studentLoginStep: 'selectName',
     pendingStudentName: '',
 
@@ -563,6 +664,11 @@
     showThemeSummaryModal: false,
     themeSummaryFor: '',
     themeSummaryData: [],
+
+    registrationOpen: false,
+    registrationClosesAt: 0,
+
+    showHelpModal: false,
 
     busy: false,
     error: '',
@@ -736,11 +842,12 @@
   async function handleRegisterTeacherPassword(){
     const pw = document.getElementById('initTeacherPasswordInput').value;
     const pw2 = document.getElementById('initTeacherPasswordConfirm').value;
-    if(pw.length < 4){ state.error='パスワードは4文字以上で設定してください'; render(); return; }
+    if(pw.length < TEACHER_PASSWORD_MIN_LENGTH){ state.error='パスワードは' + TEACHER_PASSWORD_MIN_LENGTH + '文字以上で設定してください'; render(); return; }
     if(pw !== pw2){ state.error='パスワード（確認）が一致しません'; render(); return; }
     state.busy = true; state.error=''; render();
     try{
       const res = await apiCall('registerTeacherPassword', { password: pw });
+      state.hasTeacherPassword = true;
       state.role = 'teacher';
       state.teacherPassword = pw;
       state.view = 'teacher';
@@ -760,13 +867,15 @@
 
   // 生徒：名前を選んだあとに、パスワード登録済みかどうかを確認する
   async function handleStudentSelectName(){
-    const name = document.getElementById('studentNameSelect').value;
+    const select = document.getElementById('studentNameSelect');
+    const name = select ? select.value : state.pendingStudentName;
     if(!name){ state.error='名前を選んでください'; render(); return; }
     state.busy = true; state.error=''; render();
     try{
       const res = await apiCall('checkStudentAccount', { name, token: state.studentToken });
       state.pendingStudentName = name;
-      state.studentLoginStep = res.hasPassword ? 'enterPassword' : 'setPassword';
+      state.studentLoginStep = res.hasPassword ? 'enterPassword'
+        : (res.registrationOpen === false ? 'registrationClosed' : 'setPassword');
     }catch(e){
       state.error = e.message;
     }finally{
@@ -785,7 +894,7 @@
   async function handleRegisterStudentPassword(){
     const pw = document.getElementById('studentNewPasswordInput').value;
     const pw2 = document.getElementById('studentNewPasswordConfirm').value;
-    if(pw.length < 4){ state.error='パスワードは4文字以上で設定してください'; render(); return; }
+    if(pw.length < STUDENT_PASSWORD_MIN_LENGTH){ state.error='パスワードは' + STUDENT_PASSWORD_MIN_LENGTH + '文字以上で設定してください'; render(); return; }
     if(pw !== pw2){ state.error='パスワード（確認）が一致しません'; render(); return; }
     state.busy = true; state.error=''; render();
     try{
@@ -847,6 +956,7 @@
     state.error = '';
     state.studentLoginStep = 'selectName';
     state.pendingStudentName = '';
+    state.showHelpModal = false;
     render();
   }
 
@@ -878,14 +988,16 @@
   async function loadStudentsTabData(){
     state.busy = true; render();
     try{
-      const [rosterRes, themesRes, tokenRes] = await Promise.allSettled([
+      const [rosterRes, themesRes, tokenRes, registrationRes] = await Promise.allSettled([
         apiCall('getRosterAdmin', { password: state.teacherPassword }),
         apiCall('getThemes', { password: state.teacherPassword }),
         apiCall('getStudentTokenStatus', { password: state.teacherPassword }),
+        apiCall('getRegistrationStatus', { password: state.teacherPassword }),
       ]);
       if(rosterRes.status === 'fulfilled') state.rosterAdmin = rosterRes.value.roster || [];
       if(themesRes.status === 'fulfilled') state.themes = themesRes.value.themes || [];
       if(tokenRes.status === 'fulfilled') state.teacherIssuedToken = tokenRes.value.token || '';
+      if(registrationRes.status === 'fulfilled') applyRegistrationStatus(registrationRes.value);
       // 名簿・テーマの取得に失敗した場合だけエラー表示する
       // （生徒用トークンの確認だけが失敗しても、他のデータ表示は妨げない）
       if(rosterRes.status === 'rejected'){
@@ -895,6 +1007,40 @@
       }
     }catch(e){ state.error = e.message; }
     finally{ state.busy = false; render(); }
+  }
+
+  function applyRegistrationStatus(res){
+    state.registrationOpen = !!res.open;
+    state.registrationClosesAt = Number(res.closesAt) || 0;
+  }
+
+  function isRegistrationOpenNow(){
+    return state.registrationOpen && state.registrationClosesAt > Date.now();
+  }
+
+  function formatClockTime(epochMs){
+    const d = new Date(epochMs);
+    return String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
+  }
+
+  async function handleSetRegistrationOpen(open){
+    state.busy = true; state.error=''; render();
+    try{
+      const res = await apiCall('setRegistrationOpen', { password: state.teacherPassword, open });
+      applyRegistrationStatus(res);
+      showToast(open ? '生徒のパスワード登録受付を開始しました' : '生徒のパスワード登録受付を終了しました');
+    }catch(e){ state.error = e.message; render(); }
+    finally{ state.busy = false; render(); }
+  }
+
+  function openHelpModal(){
+    state.showHelpModal = true;
+    render();
+  }
+
+  function closeHelpModal(){
+    state.showHelpModal = false;
+    render();
   }
 
   function setTeacherSubView(v){
@@ -972,7 +1118,7 @@
     const teacherName = document.getElementById('settingsTeacherNameInput').value.trim();
     const className = document.getElementById('settingsClassNameInput').value.trim();
     const newPassword = document.getElementById('settingsNewPasswordInput').value;
-    if(newPassword && newPassword.length < 4){ state.error='パスワードは4文字以上で設定してください'; render(); return; }
+    if(newPassword && newPassword.length < TEACHER_PASSWORD_MIN_LENGTH){ state.error='パスワードは' + TEACHER_PASSWORD_MIN_LENGTH + '文字以上で設定してください'; render(); return; }
     state.busy = true; state.error=''; render();
     try{
       const res = await apiCall('updateTeacherSettings', {
@@ -1065,12 +1211,13 @@
   async function handlePurgeLesson(lessonId){
     const lesson = state.deletedLessons.find(l => l.lessonId === lessonId);
     const title = lesson ? lesson.title : '';
-    if(!confirm('「' + title + '」をスプレッドシートから完全に削除します。\nこの操作は元に戻せません。よろしいですか？\n（生徒の回答データは「回答」シートに残ります）')) return;
+    const responseCount = lesson ? (lesson.responseCount || 0) : 0;
+    if(!confirm('「' + title + '」を完全に削除します。\nこの授業への生徒の回答（' + responseCount + '件）も一緒に削除されます。\nこの操作は元に戻せません。よろしいですか？')) return;
     state.busy = true; state.error=''; render();
     try{
       await apiCall('purgeLesson', { password: state.teacherPassword, lessonId });
       state.deletedLessons = state.deletedLessons.filter(l => l.lessonId !== lessonId);
-      showToast('授業を完全に削除しました');
+      showToast('授業と回答を完全に削除しました');
     }catch(e){ state.error = e.message; render(); }
     finally{ state.busy = false; render(); }
   }
@@ -1216,7 +1363,7 @@
   async function handleSetStudentPassword(idx){
     const student = state.rosterAdmin[idx];
     const pw = document.getElementById('set-password-input-'+idx).value;
-    if(pw.length < 4){ state.error='パスワードは4文字以上で設定してください'; render(); return; }
+    if(pw.length < STUDENT_PASSWORD_MIN_LENGTH){ state.error='パスワードは' + STUDENT_PASSWORD_MIN_LENGTH + '文字以上で設定してください'; render(); return; }
     state.busy = true; state.error=''; render();
     try{
       await apiCall('setStudentPassword', { password: state.teacherPassword, name: student.name, newPassword: pw });
@@ -1405,7 +1552,7 @@
             <div class="brand">
               <h1>学習交流<span>シート</span></h1>
             </div>
-            <p class="tagline">ふりかえりを記録し、積み重ねていくための学習ノート（試作版）</p>
+            <p class="tagline">ふりかえりを記録し、積み重ねていくための学習ノート</p>
             ${state.connected ? renderStudentLoginForm() : `<p class="loading-line">接続しています…</p>`}
             ${state.error ? `<div class="error-box">${escapeHtml(state.error)}</div>` : ''}
           </div>
@@ -1421,7 +1568,7 @@
               <div class="brand">
                 <h1>学習交流<span>シート</span></h1>
               </div>
-              <p class="tagline">ふりかえりを記録し、積み重ねていくための学習ノート（試作版）</p>
+              <p class="tagline">ふりかえりを記録し、積み重ねていくための学習ノート</p>
 
               <button class="back-link" onclick="toggleStudentCodeInput(false)">← 先生用の接続にもどる</button>
               <label for="studentCodeInput">生徒用の接続コード</label>
@@ -1441,7 +1588,7 @@
             <div class="brand">
               <h1>学習交流<span>シート</span></h1>
             </div>
-            <p class="tagline">ふりかえりを記録し、積み重ねていくための学習ノート（試作版）</p>
+            <p class="tagline">ふりかえりを記録し、積み重ねていくための学習ノート</p>
 
             <label for="apiUrlInput">接続先URL（Webアプリ URL）</label>
             <input id="apiUrlInput" type="text" placeholder="https://script.google.com/macros/s/.../exec" value="${escapeHtml(state.apiUrl)}">
@@ -1492,8 +1639,8 @@
         <div class="modal-card">
           <h3>初回ログイン</h3>
           <p class="muted" style="font-size:13.5px;">はじめてのご利用ですね。今後使う先生用パスワードを設定してください。</p>
-          <label for="initTeacherPasswordInput">あたらしいパスワード（4文字以上）</label>
-          <input id="initTeacherPasswordInput" type="password" placeholder="4文字以上で入力">
+          <label for="initTeacherPasswordInput">あたらしいパスワード（${TEACHER_PASSWORD_MIN_LENGTH}文字以上）</label>
+          <input id="initTeacherPasswordInput" type="password" placeholder="${TEACHER_PASSWORD_MIN_LENGTH}文字以上で入力">
           <label for="initTeacherPasswordConfirm">もう一度入力（確認）</label>
           <input id="initTeacherPasswordConfirm" type="password" placeholder="もう一度同じパスワードを入力">
           <button class="primary-btn" onclick="handleRegisterTeacherPassword()" ${state.busy?'disabled':''}>設定してはじめる</button>
@@ -1508,12 +1655,20 @@
       return `
         <button class="back-link" onclick="handleStudentBackToSelect()">← 名前の選択にもどる</button>
         <p class="muted" style="font-size:13.5px;">${escapeHtml(state.pendingStudentName)} さん、はじめてのログインですね。今後使うパスワードを決めてください。</p>
-        <label for="studentNewPasswordInput">あたらしいパスワード（4文字以上）</label>
-        <input id="studentNewPasswordInput" type="password" placeholder="4文字以上で入力">
+        <label for="studentNewPasswordInput">あたらしいパスワード（${STUDENT_PASSWORD_MIN_LENGTH}文字以上）</label>
+        <input id="studentNewPasswordInput" type="password" placeholder="${STUDENT_PASSWORD_MIN_LENGTH}文字以上で入力">
         <label for="studentNewPasswordConfirm">もう一度入力（確認）</label>
         <input id="studentNewPasswordConfirm" type="password" placeholder="もう一度同じパスワードを入力">
         <button class="primary-btn" onclick="handleRegisterStudentPassword()" ${state.busy?'disabled':''}>登録してはじめる</button>
         <p class="info-note">次回からは、同じ名前を選んでこのパスワードでログインします。忘れないようにしましょう。</p>
+      `;
+    }
+    if(state.studentLoginStep === 'registrationClosed'){
+      return `
+        <button class="back-link" onclick="handleStudentBackToSelect()">← 名前の選択にもどる</button>
+        <p class="muted" style="font-size:13.5px;">${escapeHtml(state.pendingStudentName)} さんは、まだパスワードが決まっていません。</p>
+        <p class="info-note">いまはパスワードの登録を受け付けていません。先生に「登録受付」を始めてもらってから、もう一度ためしてください。</p>
+        <button class="primary-btn" onclick="handleStudentSelectName()" ${state.busy?'disabled':''}>もう一度ためす</button>
       `;
     }
     if(state.studentLoginStep === 'enterPassword'){
@@ -1533,7 +1688,7 @@
         ${state.roster.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('')}
       </select>
       <button class="primary-btn" onclick="handleStudentSelectName()" ${state.busy?'disabled':''}>次へ</button>
-      ${state.roster.length===0 ? '<p class="muted" style="font-size:12.5px;margin-top:8px;">※ 名簿が空です。「名簿」シートに生徒名を入力してください。</p>' : ''}
+      ${state.roster.length===0 ? '<p class="muted" style="font-size:12.5px;margin-top:8px;">※ 名簿が空です。先生に名簿の登録を確認してください。</p>' : ''}
     `;
   }
 
@@ -1544,7 +1699,10 @@
         <header class="topbar">
           <div class="topbar-title">学習交流シート<span class="role-badge">先生</span></div>
           <div class="topbar-meta">${escapeHtml(state.className)}${state.teacherName ? ' ・ ' + escapeHtml(state.teacherName) : ''}</div>
-          <button class="logout" onclick="handleLogout()">ログアウト</button>
+          <div class="topbar-actions">
+            <button class="logout" onclick="openHelpModal()">使い方</button>
+            <button class="logout" onclick="handleLogout()">ログアウト</button>
+          </div>
         </header>
         <nav class="tabs">
           <button class="${state.teacherSubView==='create'?'active':''}" onclick="setTeacherSubView('create')">授業を作成</button>
@@ -1564,6 +1722,7 @@
       ${state.showThemeFilterModal ? renderThemeResponsesModal() : ''}
       ${state.showThemeSummaryModal ? renderThemeSummaryModal() : ''}
       ${state.showDeletedLessonsModal ? renderDeletedLessonsModal() : ''}
+      ${state.showHelpModal ? renderHelpModal('teacher') : ''}
     `;
   }
 
@@ -1776,7 +1935,7 @@
           <input id="settingsClassNameInput" type="text" placeholder="例：6年1組" value="${escapeHtml(state.className)}">
         </div>
         <div class="field-row">
-          <label for="settingsNewPasswordInput">新しいパスワード（変更する場合のみ・4文字以上）</label>
+          <label for="settingsNewPasswordInput">新しいパスワード（変更する場合のみ・${TEACHER_PASSWORD_MIN_LENGTH}文字以上）</label>
           <input id="settingsNewPasswordInput" type="password" placeholder="変更しない場合は空欄のまま">
         </div>
         <button class="primary-btn" onclick="handleUpdateTeacherSettings()" ${state.busy?'disabled':''}>保存する</button>
@@ -1805,9 +1964,32 @@
     `;
   }
 
+  function renderRegistrationCard(){
+    const open = isRegistrationOpenNow();
+    return `
+      <div class="card">
+        <div class="roster-row-head">
+          <h2 style="font-size:16px;color:var(--navy);">生徒のパスワード登録受付</h2>
+          <span class="badge ${open?'done':'pending'}">${open?'受付中':'受付していません'}</span>
+        </div>
+        <p class="muted" style="font-size:13px;">
+          はじめてログインする生徒や、パスワードをリセットした生徒は、受付中のあいだだけ自分のパスワードを登録できます。
+          授業中など、先生が見ている時間に受付を始めてください。受付は${REGISTRATION_WINDOW_MINUTES}分たつと自動で終わります。
+        </p>
+        ${open ? `<p style="font-size:13.5px;font-weight:700;color:var(--navy);margin:8px 0 0;">${formatClockTime(state.registrationClosesAt)} に自動で終了します</p>` : ''}
+        <div class="card-actions">
+          ${open
+            ? `<button class="ghost-btn" onclick="handleSetRegistrationOpen(false)" ${state.busy?'disabled':''}>受付を終わる</button>`
+            : `<button class="gold-btn" onclick="handleSetRegistrationOpen(true)" ${state.busy?'disabled':''}>受付を始める</button>`}
+        </div>
+      </div>
+    `;
+  }
+
   function renderStudentAdmin(){
     return `
       ${renderStudentUrlCard()}
+      ${renderRegistrationCard()}
       <div class="card">
         <h2 style="font-size:16px;color:var(--navy);">生徒を追加</h2>
         <div class="field-row">
@@ -1835,7 +2017,7 @@
           </div>
           ${state.settingPasswordFor === idx ? `
             <div class="field-row" style="margin-top:12px;">
-              <label for="set-password-input-${idx}">新しいパスワード（4文字以上・生徒に伝えてください）</label>
+              <label for="set-password-input-${idx}">新しいパスワード（${STUDENT_PASSWORD_MIN_LENGTH}文字以上・生徒に伝えてください）</label>
               <input id="set-password-input-${idx}" type="text" placeholder="例：abcd1234">
               <button class="gold-btn" style="margin-top:8px;" onclick="handleSetStudentPassword(${idx})" ${state.busy?'disabled':''}>このパスワードを設定する</button>
             </div>
@@ -1925,7 +2107,7 @@
           </div>
           <p class="muted" style="font-size:13px;margin:6px 0 4px;">
             ここにある授業は生徒の画面からは見えません。「元に戻す」で復活できます。
-            「完全に削除」を押すと、スプレッドシートからも消え、元に戻せなくなります。
+            「完全に削除」を押すと、その授業への生徒の回答も一緒に消え、元に戻せなくなります。
           </p>
           ${state.busy ? `<p class="loading-line">読み込み中…</p>` : (
             state.deletedLessons.length === 0
@@ -1936,6 +2118,7 @@
                   <div class="lesson-title">${escapeHtml(l.title)}</div>
                   ${l.theme ? `<div style="margin-top:8px;"><span class="theme-chip plain">${escapeHtml(l.theme)}</span></div>` : ''}
                   <p class="muted" style="font-size:13px;margin:8px 0 0;">${escapeHtml(l.question)}</p>
+                  <p class="muted" style="font-size:12.5px;margin:6px 0 0;">生徒の回答：${Number(l.responseCount) || 0}件</p>
                   <div class="card-actions">
                     <button class="gold-btn" onclick="handleRestoreLesson('${l.lessonId}')" ${state.busy?'disabled':''}>元に戻す</button>
                     <button class="ghost-btn" style="color:var(--danger);" onclick="handlePurgeLesson('${l.lessonId}')" ${state.busy?'disabled':''}>完全に削除</button>
@@ -1949,6 +2132,26 @@
     `;
   }
 
+  function renderHelpModal(role){
+    const help = HELP_CONTENT[role];
+    return `
+      <div class="modal-overlay top-aligned" onclick="if(event.target===this) closeHelpModal()">
+        <div class="modal-card wide">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <h3>${escapeHtml(help.title)}</h3>
+            <button class="link-btn" onclick="closeHelpModal()">閉じる</button>
+          </div>
+          ${help.sections.map(sec => `
+            <div class="help-section">
+              <h4>${escapeHtml(sec.heading)}</h4>
+              <ul>${sec.items.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+
   // ---------------- 生徒用 ----------------
   function renderStudentScreen(){
     return `
@@ -1956,7 +2159,10 @@
         <header class="topbar">
           <div class="topbar-title">学習交流シート<span class="role-badge">生徒</span></div>
           <div class="topbar-meta">${escapeHtml(state.studentName)} さん ・ ${escapeHtml(state.className)}</div>
-          <button class="logout" onclick="handleLogout()">ログアウト</button>
+          <div class="topbar-actions">
+            <button class="logout" onclick="openHelpModal()">使い方</button>
+            <button class="logout" onclick="handleLogout()">ログアウト</button>
+          </div>
         </header>
         <nav class="tabs">
           <button class="${state.studentSubView==='lessons'?'active':''}" onclick="setStudentSubView('lessons')">授業</button>
@@ -1967,6 +2173,7 @@
           ${state.studentSubView === 'lessons' ? renderStudentLessons() : renderStudentRecords()}
         </main>
       </div>
+      ${state.showHelpModal ? renderHelpModal('student') : ''}
     `;
   }
 
