@@ -1,39 +1,39 @@
 /**
- * 学習交流シート（プロトタイプ）バックエンド
+ * 学習交流シート バックエンド
  * ------------------------------------------------------
  * このスクリプトは、Googleスプレッドシートに「コンテナバインド」して使います。
  * 教科書アプリ側（フロントエンド）は、このスクリプトを「ウェブアプリ」として
  * デプロイしたURL（exec URL）に対してAPIリクエストを送り、データの読み書きを行います。
  *
- * できること（コア機能＋最低限の本人確認）
+ * できること
  *  - 生徒が、公開された授業に対して「ふりかえり」を入力・保存する
  *  - 教員が、生徒の入力内容を一覧で確認し、コメント・10段階評価・いいねをつけて保存する
  *  - 生徒が、後日「きろくを見る」で自分の過去の入力＋先生のコメント等を見返す
- *  - 生徒は名簿のパスワード列が空のときだけ初回パスワード登録ができ、
- *    以降は名前＋パスワードでログインする（教師ログインと同じ考え方）
+ *  - 生徒は、先生が「登録受付」をONにしている間だけ初回パスワード登録ができ、
+ *    以降は名前＋パスワードでログインする
  *
  * 使い方（概要）
  *  1. 新しいGoogleスプレッドシートを作成する
  *  2. 拡張機能 > Apps Script を開き、このファイルの内容を貼り付けて保存する
  *  3. スプレッドシートをリロードすると「学習交流シート」メニューが出るので
- *     「シートを初期化」を実行する（設定/名簿/授業/回答シートが作られる）
- *  4. 「設定」シートにクラス名・教師パスワードなどを入力する
- *  5. 「名簿」シートに生徒の名前を入力する（パスワード列は空のままでよい＝生徒が自分で初回登録する）
- *  6. Apps Scriptエディタの「デプロイ」>「新しいデプロイ」>
+ *     「シートを初期化」を実行する（設定/名簿/授業/回答/テーマシートが作られる）
+ *  4. Apps Scriptエディタの「デプロイ」>「新しいデプロイ」>
  *     種類「ウェブアプリ」を選び、
  *       - 実行するユーザー: 自分
  *       - アクセスできるユーザー: 全員
  *     でデプロイする
- *  7. 発行されたウェブアプリURL（.../exec）を、index.html の
- *     「接続先URL」欄に入力する
+ *  5. 発行されたウェブアプリURL（.../exec）を、index.html の
+ *     「接続先URL」欄に入力し、先生用パスワードを設定する
+ *  6. クラス名・名簿はアプリの画面から登録する
  *
  * 注意：コードを書き換えたあとは、毎回「デプロイを管理」>「編集」>
  *      「新しいバージョン」でデプロイし直さないと変更が反映されません。
  *
- * セキュリティに関する注記：
- *  - パスワードはスプレッドシートに平文で保存されます（試作のための簡略化）。
- *  - 生徒の初回パスワード登録は「最初に名乗った人がそのパスワードを設定できる」方式です。
- *    本運用前には、教師が初期パスワードを配布する方式への変更も検討してください。
+ * セキュリティ：
+ *  - スプレッドシートは誰にも共有しないこと（共有設定は「制限付き」のまま）。
+ *    生徒の操作はすべてこのスクリプトが先生の権限で代行するため、共有は不要です。
+ *  - パスワードはソルト付きSHA-256のハッシュで保存し、平文は保存しません。
+ *  - パスワードを忘れた場合は、メニュー「先生のパスワードをリセット」で再設定できます。
  */
 
 const SHEET_SETTINGS = '設定';
@@ -42,7 +42,33 @@ const SHEET_LESSONS = '授業';
 const SHEET_RESPONSES = '回答';
 const SHEET_THEMES = 'テーマ';
 const SETTING_STUDENT_TOKEN = '生徒用トークン';
+const SETTING_TEACHER_PASSWORD = '教師パスワード';
+const SETTING_REGISTRATION_UNTIL = '生徒登録受付終了';
+const SETTING_DISPLAY_MODE = '表示方法(本名/番号/匿名)';
+const DISPLAY_MODES = ['本名', '番号', '匿名'];
 const DEFAULT_THEMES = ['平和', '命', '多様性', '災害', '家族'];
+
+const ROSTER_HEADERS = ['出席番号', '生徒名', 'パスワード', '生徒ID'];
+const LESSON_HEADERS = ['授業ID', '日付', 'タイトル', '発問', '公開', 'テーマ', 'お気に入り', '削除済み'];
+const RESPONSE_HEADERS = [
+  '回答ID', '授業ID', '授業タイトル', '出席番号', '生徒名', '回答内容',
+  '提出日時', '教師コメント', 'コメント日時', '評価', 'いいね', '生徒ID',
+];
+
+const TEACHER_PASSWORD_MIN_LENGTH = 8;
+const STUDENT_PASSWORD_MIN_LENGTH = 4;
+const REGISTRATION_WINDOW_MINUTES = 60;
+const WRITE_LOCK_TIMEOUT_MS = 10000;
+const TEACHER_LOGIN_BUCKET = 'teacherLogin';
+
+const WRITE_ACTIONS = [
+  'registerStudentPassword', 'registerTeacherPassword', 'updateTeacherSettings',
+  'getStudentToken', 'setRegistrationOpen',
+  'createLesson', 'setLessonPublished', 'setLessonTheme', 'setLessonFavorite',
+  'deleteLesson', 'restoreLesson', 'purgeLesson', 'addTheme', 'removeTheme',
+  'submitReflection', 'saveComment',
+  'addStudent', 'removeStudent', 'resetStudentPassword', 'setStudentPassword',
+];
 
 // ============================================================
 // 初期化（スプレッドシートのメニューから実行する）
@@ -52,69 +78,344 @@ function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('学習交流シート')
     .addItem('シートを初期化', 'initializeSheets')
+    .addItem('初期テンプレートに戻す', 'restoreTemplate')
+    .addSeparator()
+    .addItem('先生ログインのロックを解除', 'unlockTeacherLogin')
+    .addItem('先生のパスワードをリセット', 'resetTeacherPassword')
     .addToUi();
 }
 
+// 先生ログインの一時ロックを解除する（スプレッドシートのメニューから実行する）
+function unlockTeacherLogin() {
+  clearRateLimit(TEACHER_LOGIN_BUCKET);
+  SpreadsheetApp.getUi().alert('先生ログインのロックを解除しました。アプリからログインできます。');
+}
+
+// 先生のパスワードを空に戻す（スプレッドシートのメニューから実行する）
+function resetTeacherPassword() {
+  const ui = SpreadsheetApp.getUi();
+  const answer = ui.alert(
+    '先生のパスワードをリセットします。\n' +
+    'リセット後、アプリを開くと新しいパスワードの設定画面が表示されます。\n' +
+    'リセットしたら、すぐにアプリを開いて新しいパスワードを設定してください。\n\n' +
+    'リセットしますか？',
+    ui.ButtonSet.YES_NO
+  );
+  if (answer !== ui.Button.YES) return;
+  setSettingValue(SETTING_TEACHER_PASSWORD, '');
+  clearRateLimit(TEACHER_LOGIN_BUCKET);
+  ui.alert('先生のパスワードをリセットしました。アプリを開いて新しいパスワードを設定してください。');
+}
+
+// すべてのシートを空の状態に戻す（スプレッドシートのメニューから実行する）
 function initializeSheets() {
+  const ui = SpreadsheetApp.getUi();
+  const answer = ui.alert(
+    '【確認】シートを初期化します',
+    'すべてのシートの内容を消して、空の状態に戻します。\n\n' +
+    '・名簿（生徒の名前とパスワード）\n' +
+    '・授業\n' +
+    '・生徒の回答、先生の評価とコメント\n' +
+    '・設定（クラス名、担任名、先生のパスワード、接続コード）\n\n' +
+    'テーマは最初の5つ（平和・命・多様性・災害・家族）に戻ります。\n' +
+    '消した内容は元に戻せません。本当に実行しますか？',
+    ui.ButtonSet.YES_NO
+  );
+  if (answer !== ui.Button.YES) {
+    ui.alert('初期化を中止しました。');
+    return;
+  }
+  resetAllSheets(DEFAULT_THEMES);
+  ui.alert(
+    '初期化が完了しました。\n' +
+    'アプリを開くと、先生のパスワードを設定する画面が表示されます。\n' +
+    '（このスプレッドシートは誰にも共有しないでください）'
+  );
+}
+
+// ダミーの6年2組のデータが入った「初期テンプレート」の状態に戻す（スプレッドシートのメニューから実行する）
+function restoreTemplate() {
+  const ui = SpreadsheetApp.getUi();
+  const answer = ui.alert(
+    '【確認】初期テンプレートに戻します',
+    'すべてのシートの内容を消して、見本のデータ（6年2組・生徒30人・授業5つ・回答のサンプル）が入った状態に戻します。\n\n' +
+    '今入っている名簿・授業・回答・設定（先生のパスワード、接続コードを含む）はすべて消え、元に戻せません。\n' +
+    '本当に実行しますか？',
+    ui.ButtonSet.YES_NO
+  );
+  if (answer !== ui.Button.YES) {
+    ui.alert('初期テンプレートへの復元を中止しました。');
+    return;
+  }
+  resetAllSheets(TEMPLATE_DATA.themes);
+  writeTemplateData();
+  ui.alert(
+    '初期テンプレートに戻しました。\n' +
+    '実際の授業で使うときは、メニューの「シートを初期化」で見本のデータを消してから使い始めてください。'
+  );
+}
+
+function getOrCreateSheet(ss, name) {
+  return ss.getSheetByName(name) || ss.insertSheet(name);
+}
+
+function resetSheet(sheet, headers) {
+  sheet.clear();
+  sheet.getRange(1, 1, sheet.getMaxRows(), sheet.getMaxColumns()).clearDataValidations();
+  sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+  sheet.setFrozenRows(1);
+}
+
+function settingsRows(values) {
+  const v = values || {};
+  return [
+    ['クラス名', v.className || '', 'アプリの画面に表示されるクラス名です。アプリの「設定」タブからも変更できます。'],
+    ['担任名', v.teacherName || '', 'アプリの画面に表示される先生の名前です。アプリの「設定」タブからも変更できます。'],
+    [SETTING_TEACHER_PASSWORD, '', '先生のパスワードを読み取れない形に変換した値です。直接入力しないでください。変更はアプリの「設定」タブで、忘れたときはメニュー「先生のパスワードをリセット」で行います。'],
+    [SETTING_DISPLAY_MODE, v.displayMode || DISPLAY_MODES[0], '生徒の表示方法（本名／番号／匿名）をプルダウンで選びます。※現在のアプリの画面には反映されません（今後の機能のための設定です）。'],
+    [SETTING_STUDENT_TOKEN, '', '接続コードのもとになる合言葉です。アプリの「生徒管理」タブで発行・再発行します。直接入力しないでください。'],
+    [SETTING_REGISTRATION_UNTIL, '', '生徒のパスワード登録受付が終わる時刻です（アプリが自動で記録します）。直接入力しないでください。'],
+  ];
+}
+
+// 5つのシートを見出しだけの状態に戻し、設定と指定したテーマを書き込む
+function resetAllSheets(themes) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
 
-  let settings = ss.getSheetByName(SHEET_SETTINGS);
-  if (!settings) {
-    settings = ss.insertSheet(SHEET_SETTINGS);
-    settings.getRange('A1:B6').setValues([
-      ['設定項目', '値'],
-      ['クラス名', '6年1組'],
-      ['担任名', ''],
-      ['教師パスワード', ''],
-      ['表示方法(本名/番号/匿名)', '本名'],
-      [SETTING_STUDENT_TOKEN, ''],
+  const settings = getOrCreateSheet(ss, SHEET_SETTINGS);
+  resetSheet(settings, ['設定項目', '値', '説明']);
+  const rows = settingsRows();
+  settings.getRange(2, 1, rows.length, 3).setValues(rows);
+  applySettingsFormat(settings);
+
+  const roster = getOrCreateSheet(ss, SHEET_ROSTER);
+  resetSheet(roster, ROSTER_HEADERS);
+  roster.setColumnWidth(1, 90);
+  roster.setColumnWidth(2, 160);
+  roster.setColumnWidth(3, 160);
+  roster.setColumnWidth(4, 160);
+
+  const lessons = getOrCreateSheet(ss, SHEET_LESSONS);
+  resetSheet(lessons, LESSON_HEADERS);
+  lessons.setColumnWidths(1, LESSON_HEADERS.length, 140);
+  lessons.setColumnWidth(3, 220);
+  lessons.setColumnWidth(4, 360);
+
+  const themeSheet = getOrCreateSheet(ss, SHEET_THEMES);
+  resetSheet(themeSheet, ['テーマ']);
+  if (themes && themes.length > 0) {
+    themeSheet.getRange(2, 1, themes.length, 1).setValues(themes.map((t) => [t]));
+  }
+  themeSheet.setColumnWidth(1, 160);
+
+  const responses = getOrCreateSheet(ss, SHEET_RESPONSES);
+  resetSheet(responses, RESPONSE_HEADERS);
+  responses.setColumnWidths(1, RESPONSE_HEADERS.length, 120);
+  responses.setColumnWidth(3, 200);
+  responses.setColumnWidth(4, 80);
+  responses.setColumnWidth(6, 360);
+  responses.setColumnWidth(8, 280);
+
+  clearRateLimit(TEACHER_LOGIN_BUCKET);
+}
+
+function applySettingsFormat(sheet) {
+  sheet.setColumnWidth(1, 200);
+  sheet.setColumnWidth(2, 200);
+  sheet.setColumnWidth(3, 520);
+  sheet.getRange(2, 3, sheet.getMaxRows() - 1, 1).setWrap(true);
+  const data = sheet.getDataRange().getValues();
+  for (let i = 1; i < data.length; i++) {
+    if (String(data[i][0]) === SETTING_DISPLAY_MODE) {
+      const rule = SpreadsheetApp.newDataValidation()
+        .requireValueInList(DISPLAY_MODES, true)
+        .setAllowInvalid(false)
+        .build();
+      sheet.getRange(i + 1, 2).setDataValidation(rule);
+    }
+  }
+}
+
+// ============================================================
+// 初期テンプレートの見本データ
+// ============================================================
+
+const TEMPLATE_DATA = {
+  className: '6年2組',
+  teacherName: '山田太郎',
+  displayMode: '本名',
+  themes: ['平和', '多様性', '災害', '家族', '命'],
+  students: [
+    '青木 さくら', '石川 はると', '上田 ゆい', '遠藤 そうた', '大野 みお',
+    '加藤 れん', '木村 あおい', '工藤 ゆうと', '小林 ひなた', '斉藤 けんた',
+    '佐々木 りこ', '清水 だいき', '鈴木 ほのか', '高橋 しょう', '田中 めい',
+    '千葉 こうき', '土屋 ゆな', '中村 りく', '西田 あかり', '野口 たける',
+    '橋本 ことね', '林 そうま', '原田 ちひろ', '藤井 かいと', '前田 まゆ',
+    '松本 ゆうき', '三浦 あんな', '村上 たいが', '森 さき', '山口 はやと',
+  ],
+  lessons: [
+    {
+      date: '2026-10-06', theme: '平和', favorite: true, submitted: 16, commented: 12,
+      title: '平和のために、わたしたちにできること',
+      question: '平和な毎日を守るために、自分にできることは何だと思いますか？',
+      answers: [
+        'けんかをしたときに、相手の話を最後まで聞くことが、小さな平和につながると思いました。',
+        '戦争の話を聞いて、今の生活が当たり前ではないと分かりました。家族や友だちを大切にしたいです。',
+        'こまっている人がいたら声をかけることが、自分にできる平和だと思います。',
+        '悪口を言わないことから始めたいです。言葉で人をきずつけることも争いだと思いました。',
+        '世界のニュースをもっと知りたいと思いました。知ることが平和の一歩だと思います。',
+        '意見がちがっても、話し合って決めることを大切にしたいです。',
+        'おじいちゃんに戦争のころの話を聞いてみたいと思いました。',
+        'クラスでだれかが一人になっていたら、さそうようにしたいです。',
+      ],
+    },
+    {
+      date: '2026-10-20', theme: '多様性', favorite: false, submitted: 15, commented: 10,
+      title: 'ちがいを認め合うクラス',
+      question: '自分とちがう考えの人と出会ったとき、どんなことを大切にしたいですか？',
+      answers: [
+        'ちがう意見を聞くと、自分では気づかなかったことが分かるので、まず聞くことを大切にしたいです。',
+        '「なんで？」と思ったときに、すぐに否定しないで理由を聞いてみたいです。',
+        '一人ひとり得意なことがちがうから、クラスはおもしろいのだと思いました。',
+        '自分の考えも言いながら、相手の考えも大事にできる人になりたいです。',
+        '外国から来た友だちの話を聞いて、知らない文化がたくさんあると思いました。',
+        'ちがうことは悪いことではなく、ちがうからこそ助け合えると思います。',
+        '自分とちがう考えでも、相手の気持ちを想像してみたいです。',
+      ],
+    },
+    {
+      date: '2026-11-04', theme: '災害', favorite: false, submitted: 14, commented: 9,
+      title: '地震が起きたらどうする？',
+      question: '災害が起きたとき、自分や家族を守るためにできることは何ですか？',
+      answers: [
+        '家族と集まる場所を決めておくことが大切だと思いました。今日、家で話し合います。',
+        'まずは自分の身を守ること。机の下にもぐるなど、学校で習ったことを思い出したいです。',
+        '非常用のリュックに何が入っているか、家で確認してみようと思います。',
+        '小さい子やお年寄りがいたら、声をかけて一緒に避難したいです。',
+        'ひなん所の場所を地図で調べてみたら、思っていたより遠かったです。',
+        'あわてないために、ふだんから訓練を本気でやることが大事だと思いました。',
+        '水や食べ物をどれくらい用意すればいいか、家族で考えたいです。',
+      ],
+    },
+    {
+      date: '2026-11-17', theme: '家族', favorite: true, submitted: 15, commented: 8,
+      title: '家族のありがとう',
+      question: '家族に「ありがとう」を伝えたい場面を思い出して書きましょう。',
+      answers: [
+        '毎朝お弁当を作ってくれるお母さんに、ありがとうと伝えたいです。',
+        'サッカーの試合に負けたとき、お父さんがはげましてくれたことがうれしかったです。',
+        '妹が熱を出したとき、おばあちゃんが夜までそばにいてくれました。',
+        '宿題を教えてくれたお兄ちゃんに、ちゃんとお礼を言えていなかったので伝えたいです。',
+        'いつも話を聞いてくれる家族に、今日はありがとうと言ってみます。',
+        '仕事でつかれているのに、休みの日に公園に連れて行ってくれたことに感謝しています。',
+        '家族がいるから、安心して学校に来られるのだと思いました。',
+      ],
+    },
+    {
+      date: '2026-11-30', theme: '命', favorite: false, submitted: 12, commented: 3,
+      title: '命のつながり',
+      question: '命がつながっていることを感じた経験や、考えたことを書きましょう。',
+      answers: [
+        '家で飼っているメダカに赤ちゃんが生まれて、命がつながっていると感じました。',
+        'ひいおばあちゃんの写真を見て、自分がいるのはたくさんの人のおかげだと思いました。',
+        'ご飯を食べるときの「いただきます」は、命をいただくという意味だと知りました。',
+        '自分の命も、友だちの命も、同じように大切にしたいです。',
+        '弟が生まれたとき、小さな手をにぎって、命ってすごいと思いました。',
+        '植物を育てて、命は毎日少しずつ変わっていくのだと気づきました。',
+      ],
+    },
+  ],
+  comments: [
+    '自分の言葉でしっかり考えられていますね。',
+    'とても大切な気づきです。ぜひ続けてみてください。',
+    '具体的な場面が書かれていて、気持ちがよく伝わります。',
+    '友だちの意見にもふれていて、考えが深まっていますね。',
+    '行動につなげようとしているところがすばらしいです。',
+    'この気づきを、ぜひ家族にも話してみてください。',
+    'もう少し理由をくわしく書けると、さらによくなります。',
+    '前回よりも考えが広がっていますね。',
+  ],
+};
+
+function seededRandom(seed) {
+  let x = seed;
+  return function () {
+    x = (x * 16807) % 2147483647;
+    return x / 2147483647;
+  };
+}
+
+function jstDate(dateStr, hour, minute) {
+  const pad = (n) => ('0' + n).slice(-2);
+  return new Date(dateStr + 'T' + pad(hour) + ':' + pad(minute) + ':00+09:00');
+}
+
+// 初期テンプレートの見本データを書き込む（resetAllSheets の直後に呼ぶ）
+function writeTemplateData() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const data = TEMPLATE_DATA;
+  const random = seededRandom(20261201);
+
+  setSettingValues({
+    'クラス名': toCellText(data.className),
+    '担任名': toCellText(data.teacherName),
+  });
+  setSettingValue(SETTING_DISPLAY_MODE, data.displayMode);
+
+  const students = data.students.map((name, i) => ({
+    number: String(i + 1),
+    name: name,
+    id: newStudentId(),
+  }));
+  ss.getSheetByName(SHEET_ROSTER)
+    .getRange(2, 1, students.length, ROSTER_HEADERS.length)
+    .setValues(students.map((st) => [toCellText(st.number), toCellText(st.name), '', st.id]));
+
+  const lessonRows = [];
+  const responseRows = [];
+  data.lessons.forEach((lesson, lessonIndex) => {
+    const lessonId = 'L' + jstDate(lesson.date, 9, 0).getTime();
+    lessonRows.push([
+      lessonId, lesson.date, toCellText(lesson.title), toCellText(lesson.question),
+      true, toCellText(lesson.theme), lesson.favorite, false,
     ]);
-    settings.getRange('A1:B1').setFontWeight('bold');
-    settings.setColumnWidth(1, 220);
-    settings.setColumnWidth(2, 200);
-  }
 
-  let roster = ss.getSheetByName(SHEET_ROSTER);
-  if (!roster) {
-    roster = ss.insertSheet(SHEET_ROSTER);
-    roster.getRange('A1:C1').setValues([['出席番号', '生徒名', 'パスワード']]);
-    roster.getRange('A1:C1').setFontWeight('bold');
-    roster.setColumnWidth(1, 100);
-    roster.setColumnWidth(2, 160);
-    roster.setColumnWidth(3, 160);
-  }
+    const order = students.map((st, i) => ({ i: i, r: random() }))
+      .sort((a, b) => a.r - b.r)
+      .slice(0, lesson.submitted)
+      .map((o) => o.i)
+      .sort((a, b) => a - b);
 
-  let lessons = ss.getSheetByName(SHEET_LESSONS);
-  if (!lessons) {
-    lessons = ss.insertSheet(SHEET_LESSONS);
-    lessons.getRange('A1:H1').setValues([['授業ID', '日付', 'タイトル', '発問', '公開', 'テーマ', 'お気に入り', '削除済み']]);
-    lessons.getRange('A1:H1').setFontWeight('bold');
-    lessons.setColumnWidths(1, 8, 160);
-  }
+    order.forEach((studentIndex, k) => {
+      const st = students[studentIndex];
+      const submittedAt = jstDate(lesson.date, 15, 10 + k * 2);
+      const hasComment = k < lesson.commented;
+      const commentText = hasComment ? data.comments[(lessonIndex * 3 + k) % data.comments.length] : '';
+      const rating = hasComment ? 6 + Math.floor(random() * 5) : '';
+      const liked = hasComment ? random() < 0.4 : false;
+      responseRows.push([
+        'R' + submittedAt.getTime() + '_' + st.id.slice(-6),
+        lessonId,
+        toCellText(lesson.title),
+        toCellText(st.number),
+        toCellText(st.name),
+        toCellText(lesson.answers[(k + lessonIndex) % lesson.answers.length]),
+        submittedAt,
+        toCellText(commentText),
+        hasComment ? jstDate(lesson.date, 17, 30) : '',
+        rating,
+        liked,
+        st.id,
+      ]);
+    });
+  });
 
-  let themes = ss.getSheetByName(SHEET_THEMES);
-  if (!themes) {
-    themes = ss.insertSheet(SHEET_THEMES);
-    themes.getRange('A1').setValue('テーマ');
-    themes.getRange('A1').setFontWeight('bold');
-    themes.getRange(2, 1, DEFAULT_THEMES.length, 1).setValues(DEFAULT_THEMES.map((t) => [t]));
-    themes.setColumnWidth(1, 160);
-  }
-
-  let responses = ss.getSheetByName(SHEET_RESPONSES);
-  if (!responses) {
-    responses = ss.insertSheet(SHEET_RESPONSES);
-    responses.getRange('A1:I1').setValues([
-      ['回答ID', '授業ID', '生徒名', '回答内容', '提出日時', '教師コメント', 'コメント日時', '評価', 'いいね'],
-    ]);
-    responses.getRange('A1:I1').setFontWeight('bold');
-    responses.setColumnWidths(1, 9, 150);
-  }
-
-  SpreadsheetApp.getUi().alert(
-    '初期化が完了しました。\n「設定」シートと「名簿」シートに内容を入力してください。\n' +
-    '（名簿のパスワード列は空のままでOKです。生徒が初回ログイン時に自分で設定します）'
-  );
+  ss.getSheetByName(SHEET_LESSONS)
+    .getRange(2, 1, lessonRows.length, LESSON_HEADERS.length)
+    .setValues(lessonRows);
+  ss.getSheetByName(SHEET_RESPONSES)
+    .getRange(2, 1, responseRows.length, RESPONSE_HEADERS.length)
+    .setValues(responseRows);
 }
 
 // ============================================================
@@ -142,115 +443,139 @@ function handleRequest(e) {
 
     const action = params.action;
     let result;
+    let lock = null;
 
-    switch (action) {
-      case 'ping':
-        result = actionPing();
-        break;
-      case 'getRoster':
-        result = actionGetRoster(params);
-        break;
-      case 'checkStudentAccount':
-        result = actionCheckStudentAccount(params);
-        break;
-      case 'registerStudentPassword':
-        result = actionRegisterStudentPassword(params);
-        break;
-      case 'studentLogin':
-        result = actionStudentLogin(params);
-        break;
-      case 'teacherLogin':
-        result = actionTeacherLogin(params);
-        break;
-      case 'registerTeacherPassword':
-        result = actionRegisterTeacherPassword(params);
-        break;
-      case 'updateTeacherSettings':
-        result = actionUpdateTeacherSettings(params);
-        break;
-      case 'getStudentToken':
-        result = actionGetStudentToken(params);
-        break;
-      case 'getStudentTokenStatus':
-        result = actionGetStudentTokenStatus(params);
-        break;
-      case 'getLessons':
-        result = actionGetLessons(params);
-        break;
-      case 'createLesson':
-        result = actionCreateLesson(params);
-        break;
-      case 'setLessonPublished':
-        result = actionSetLessonPublished(params);
-        break;
-      case 'setLessonTheme':
-        result = actionSetLessonTheme(params);
-        break;
-      case 'setLessonFavorite':
-        result = actionSetLessonFavorite(params);
-        break;
-      case 'deleteLesson':
-        result = actionDeleteLesson(params);
-        break;
-      case 'restoreLesson':
-        result = actionRestoreLesson(params);
-        break;
-      case 'purgeLesson':
-        result = actionPurgeLesson(params);
-        break;
-      case 'getDeletedLessons':
-        result = actionGetDeletedLessons(params);
-        break;
-      case 'getThemes':
-        result = actionGetThemes(params);
-        break;
-      case 'addTheme':
-        result = actionAddTheme(params);
-        break;
-      case 'removeTheme':
-        result = actionRemoveTheme(params);
-        break;
-      case 'getAllResponsesForStudent':
-        result = actionGetAllResponsesForStudent(params);
-        break;
-      case 'getThemeEvaluationSummary':
-        result = actionGetThemeEvaluationSummary(params);
-        break;
-      case 'submitReflection':
-        result = actionSubmitReflection(params);
-        break;
-      case 'getResponsesForLesson':
-        result = actionGetResponsesForLesson(params);
-        break;
-      case 'saveComment':
-        result = actionSaveComment(params);
-        break;
-      case 'getMyRecords':
-        result = actionGetMyRecords(params);
-        break;
-      case 'getRosterAdmin':
-        result = actionGetRosterAdmin(params);
-        break;
-      case 'addStudent':
-        result = actionAddStudent(params);
-        break;
-      case 'removeStudent':
-        result = actionRemoveStudent(params);
-        break;
-      case 'resetStudentPassword':
-        result = actionResetStudentPassword(params);
-        break;
-      case 'setStudentPassword':
-        result = actionSetStudentPassword(params);
-        break;
-      default:
-        throw new Error('不明な action です: ' + action);
+    if (WRITE_ACTIONS.indexOf(action) !== -1) {
+      lock = LockService.getScriptLock();
+      if (!lock.tryLock(WRITE_LOCK_TIMEOUT_MS)) {
+        throw new Error('ただいま混み合っています。少し待ってから、もう一度お試しください。');
+      }
+    }
+
+    try {
+      result = dispatchAction(action, params);
+    } finally {
+      if (lock) lock.releaseLock();
     }
 
     return jsonOutput(Object.assign({ ok: true }, result));
   } catch (err) {
     return jsonOutput({ ok: false, error: String(err.message || err) });
   }
+}
+
+function dispatchAction(action, params) {
+  let result;
+  switch (action) {
+    case 'ping':
+      result = actionPing();
+      break;
+    case 'getRoster':
+      result = actionGetRoster(params);
+      break;
+    case 'checkStudentAccount':
+      result = actionCheckStudentAccount(params);
+      break;
+    case 'registerStudentPassword':
+      result = actionRegisterStudentPassword(params);
+      break;
+    case 'studentLogin':
+      result = actionStudentLogin(params);
+      break;
+    case 'teacherLogin':
+      result = actionTeacherLogin(params);
+      break;
+    case 'registerTeacherPassword':
+      result = actionRegisterTeacherPassword(params);
+      break;
+    case 'updateTeacherSettings':
+      result = actionUpdateTeacherSettings(params);
+      break;
+    case 'getStudentToken':
+      result = actionGetStudentToken(params);
+      break;
+    case 'getStudentTokenStatus':
+      result = actionGetStudentTokenStatus(params);
+      break;
+    case 'getRegistrationStatus':
+      result = actionGetRegistrationStatus(params);
+      break;
+    case 'setRegistrationOpen':
+      result = actionSetRegistrationOpen(params);
+      break;
+    case 'getLessons':
+      result = actionGetLessons(params);
+      break;
+    case 'createLesson':
+      result = actionCreateLesson(params);
+      break;
+    case 'setLessonPublished':
+      result = actionSetLessonPublished(params);
+      break;
+    case 'setLessonTheme':
+      result = actionSetLessonTheme(params);
+      break;
+    case 'setLessonFavorite':
+      result = actionSetLessonFavorite(params);
+      break;
+    case 'deleteLesson':
+      result = actionDeleteLesson(params);
+      break;
+    case 'restoreLesson':
+      result = actionRestoreLesson(params);
+      break;
+    case 'purgeLesson':
+      result = actionPurgeLesson(params);
+      break;
+    case 'getDeletedLessons':
+      result = actionGetDeletedLessons(params);
+      break;
+    case 'getThemes':
+      result = actionGetThemes(params);
+      break;
+    case 'addTheme':
+      result = actionAddTheme(params);
+      break;
+    case 'removeTheme':
+      result = actionRemoveTheme(params);
+      break;
+    case 'getAllResponsesForStudent':
+      result = actionGetAllResponsesForStudent(params);
+      break;
+    case 'getThemeEvaluationSummary':
+      result = actionGetThemeEvaluationSummary(params);
+      break;
+    case 'submitReflection':
+      result = actionSubmitReflection(params);
+      break;
+    case 'getResponsesForLesson':
+      result = actionGetResponsesForLesson(params);
+      break;
+    case 'saveComment':
+      result = actionSaveComment(params);
+      break;
+    case 'getMyRecords':
+      result = actionGetMyRecords(params);
+      break;
+    case 'getRosterAdmin':
+      result = actionGetRosterAdmin(params);
+      break;
+    case 'addStudent':
+      result = actionAddStudent(params);
+      break;
+    case 'removeStudent':
+      result = actionRemoveStudent(params);
+      break;
+    case 'resetStudentPassword':
+      result = actionResetStudentPassword(params);
+      break;
+    case 'setStudentPassword':
+      result = actionSetStudentPassword(params);
+      break;
+    default:
+      throw new Error('不明な action です: ' + action);
+  }
+  return result;
 }
 
 function jsonOutput(obj) {
@@ -333,22 +658,21 @@ function clearRateLimit(bucket) {
 }
 
 function checkTeacherPassword(params) {
-  const BUCKET = 'teacherLogin';
   const MAX_ATTEMPTS = 5;
   const LOCK_SECONDS = 300; // 5分
 
-  checkRateLimit(BUCKET);
+  checkRateLimit(TEACHER_LOGIN_BUCKET);
 
   const settings = getSettingsMap();
-  const correct = String(settings['教師パスワード'] || '');
-  if (!correct) {
-    throw new Error('「設定」シートに教師パスワードが設定されていません');
+  const stored = settings[SETTING_TEACHER_PASSWORD];
+  if (!hasPasswordValue(stored)) {
+    throw new Error('先生のパスワードが設定されていません。アプリを開き直して設定してください。');
   }
-  if (!params.password || String(params.password) !== correct) {
-    recordFailedAttempt(BUCKET, MAX_ATTEMPTS, LOCK_SECONDS);
+  if (!params.password || !verifyPassword(params.password, stored)) {
+    recordFailedAttempt(TEACHER_LOGIN_BUCKET, MAX_ATTEMPTS, LOCK_SECONDS);
     throw new Error('教師パスワードが正しくありません');
   }
-  clearRateLimit(BUCKET);
+  clearRateLimit(TEACHER_LOGIN_BUCKET);
   return settings;
 }
 
@@ -359,6 +683,37 @@ function checkStudentToken(params) {
   if (!token || String(params.token || '') !== token) {
     throw new Error('生徒用URLが無効です。教師に確認してください。');
   }
+}
+
+// 生徒本人の照合（名前＋パスワードが名簿と一致するか）。一致した名簿の行を返す
+function verifyStudentLogin(name, password) {
+  if (!name) throw new Error('生徒名が必要です');
+  if (!password) throw new Error('パスワードを入力してください');
+
+  const bucket = 'studentLogin_' + name;
+  const MAX_ATTEMPTS = 6;
+  const LOCK_SECONDS = 300;
+
+  checkRateLimit(bucket);
+
+  const entry = findRosterEntry(name);
+  if (!entry) throw new Error('名簿に見つかりません');
+
+  if (!hasPasswordValue(entry.password)) {
+    throw new Error('まだパスワードが設定されていません。先にパスワード登録を行ってください。');
+  }
+  if (!verifyPassword(password, entry.password)) {
+    recordFailedAttempt(bucket, MAX_ATTEMPTS, LOCK_SECONDS);
+    throw new Error('パスワードが正しくありません');
+  }
+  clearRateLimit(bucket);
+  return entry;
+}
+
+// 個人データ系アクション共通の本人照合（studentName＋password）
+function checkStudentPassword(params) {
+  const name = params.studentName && String(params.studentName).trim();
+  return verifyStudentLogin(name, params.password);
 }
 
 function setSettingValue(key, value) {
@@ -475,6 +830,148 @@ function findRosterRowIndex(data, headers, identifier) {
   return -1;
 }
 
+// ----- パスワードのハッシュ化 -----
+
+function bytesToHex(bytes) {
+  return bytes.map((b) => ('0' + (b & 0xff).toString(16)).slice(-2)).join('');
+}
+
+function digestPassword(salt, password) {
+  const bytes = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    salt + ':' + String(password),
+    Utilities.Charset.UTF_8
+  );
+  return bytesToHex(bytes);
+}
+
+function hashPassword(password) {
+  const salt = Utilities.getUuid().replace(/-/g, '');
+  return 'sha256$' + salt + '$' + digestPassword(salt, password);
+}
+
+function verifyPassword(password, stored) {
+  const parts = String(stored || '').split('$');
+  if (parts.length !== 3 || parts[0] !== 'sha256') return false;
+  return digestPassword(parts[1], password) === parts[2];
+}
+
+function hasPasswordValue(value) {
+  return !!(value && String(value).trim());
+}
+
+function validatePasswordLength(password, minLength) {
+  if (!password || String(password).length < minLength) {
+    throw new Error('パスワードは' + minLength + '文字以上で設定してください');
+  }
+}
+
+// ----- セルへの書き込み -----
+
+// 入力された文字をそのまま文字として保存する（数式・数値・日付として解釈させない）
+function toCellText(value) {
+  const text = value === undefined || value === null ? '' : String(value);
+  return text === '' ? '' : "'" + text;
+}
+
+// ----- 名簿（生徒ID） -----
+
+function newStudentId() {
+  return 'S' + Utilities.getUuid().replace(/-/g, '');
+}
+
+// 名簿シートに「生徒ID」列が無ければ追加し、IDが空の生徒にIDを振る
+function ensureRosterIds() {
+  const sheet = getSheet(SHEET_ROSTER);
+  const lastCol = Math.max(sheet.getLastColumn(), 1);
+  const header = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  let idCol = header.indexOf('生徒ID');
+  if (idCol === -1) {
+    idCol = lastCol;
+    sheet.getRange(1, idCol + 1).setValue('生徒ID');
+  }
+
+  const data = sheet.getDataRange().getValues();
+  const headers = data[0];
+  let changed = false;
+  const idColumn = [];
+  for (let i = 1; i < data.length; i++) {
+    let id = data[i][idCol] !== undefined ? String(data[i][idCol]).trim() : '';
+    const identifier = getStudentIdentifier({
+      '生徒名': data[i][headers.indexOf('生徒名')],
+      '出席番号': data[i][headers.indexOf('出席番号')],
+    });
+    if (!id && identifier) {
+      id = newStudentId();
+      changed = true;
+    }
+    idColumn.push([id]);
+  }
+  if (changed) {
+    sheet.getRange(2, idCol + 1, idColumn.length, 1).setValues(idColumn);
+  }
+  return sheet;
+}
+
+function getRosterEntries() {
+  const sheet = ensureRosterIds();
+  return sheetToObjects(sheet)
+    .map((o) => ({
+      id: String(o['生徒ID'] || ''),
+      identifier: getStudentIdentifier(o),
+      number: o['出席番号'] !== undefined && o['出席番号'] !== null ? String(o['出席番号']) : '',
+      hasName: !!(o['生徒名'] && String(o['生徒名']).trim()),
+      name: o['生徒名'] ? String(o['生徒名']).trim() : '',
+      password: o['パスワード'],
+    }))
+    .filter((e) => !!e.identifier);
+}
+
+function findRosterEntry(identifier) {
+  return getRosterEntries().find((e) => e.identifier === identifier) || null;
+}
+
+// ----- 回答（生徒ID列） -----
+
+// 回答シートに足りない列があれば末尾に追加し、列名→列番号（0始まり）の対応を返す
+function ensureResponseColumns() {
+  const sheet = getSheet(SHEET_RESPONSES);
+  const lastCol = Math.max(sheet.getLastColumn(), 1);
+  const header = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  const missing = RESPONSE_HEADERS.filter((h) => header.indexOf(h) === -1);
+  if (missing.length > 0) {
+    const start = header.filter((h) => h !== '' && h !== null).length;
+    sheet.getRange(1, start + 1, 1, missing.length).setValues([missing]);
+    missing.forEach((h, i) => (header[start + i] = h));
+  }
+  const cols = {};
+  RESPONSE_HEADERS.forEach((h) => (cols[h] = header.indexOf(h)));
+  cols.width = Math.max.apply(null, RESPONSE_HEADERS.map((h) => cols[h])) + 1;
+  return cols;
+}
+
+function ensureResponseStudentIdColumn() {
+  return ensureResponseColumns()['生徒ID'];
+}
+
+function findLessonTitle(lessonId) {
+  const lesson = sheetToObjects(getSheet(SHEET_LESSONS)).find(
+    (l) => String(l['授業ID']) === String(lessonId)
+  );
+  return lesson ? String(lesson['タイトル'] || '') : '';
+}
+
+// ----- 生徒の登録受付 -----
+
+function getRegistrationUntil(settings) {
+  const until = Number(settings[SETTING_REGISTRATION_UNTIL] || 0);
+  return isNaN(until) ? 0 : until;
+}
+
+function isRegistrationOpen(settings) {
+  return getRegistrationUntil(settings) > new Date().getTime();
+}
+
 // ============================================================
 // 各アクション
 // ============================================================
@@ -485,46 +982,48 @@ function actionPing() {
   return {
     className: settings['クラス名'] || '',
     teacherName: settings['担任名'] || '',
-    hasTeacherPassword: !!(settings['教師パスワード'] && String(settings['教師パスワード']).trim()),
+    hasTeacherPassword: hasPasswordValue(settings[SETTING_TEACHER_PASSWORD]),
   };
 }
 
 // 生徒ログイン画面の名前選択肢
 function actionGetRoster(params) {
   checkStudentToken(params);
-  const objs = sheetToObjects(getSheet(SHEET_ROSTER));
-  const roster = objs.map((o) => getStudentIdentifier(o)).filter((n) => !!n);
+  const roster = getRosterEntries().map((e) => e.identifier);
   return { roster: roster };
 }
 
-// 選んだ生徒がパスワード登録済みかどうかを確認する
+// 選んだ生徒がパスワード登録済みかどうか、登録受付中かどうかを確認する
 function actionCheckStudentAccount(params) {
   checkStudentToken(params);
   const name = params.name && String(params.name).trim();
   if (!name) throw new Error('名前を選んでください');
 
-  const objs = sheetToObjects(getSheet(SHEET_ROSTER));
-  const match = objs.find((o) => getStudentIdentifier(o) === name);
-  if (!match) throw new Error('名簿に見つかりません');
+  const entry = findRosterEntry(name);
+  if (!entry) throw new Error('名簿に見つかりません');
 
-  const pw = match['パスワード'];
-  return { hasPassword: !!(pw && String(pw).trim()) };
+  return {
+    hasPassword: hasPasswordValue(entry.password),
+    registrationOpen: isRegistrationOpen(getSettingsMap()),
+  };
 }
 
-// 初回パスワード登録（パスワード列が空のときだけ成功する）
+// 初回パスワード登録（先生が登録受付中にしていて、パスワード列が空のときだけ成功する）
 function actionRegisterStudentPassword(params) {
   checkStudentToken(params);
   const name = params.name && String(params.name).trim();
   if (!name) throw new Error('名前を選んでください');
   const password = params.password;
-  if (!password || String(password).length < 4) {
-    throw new Error('パスワードは4文字以上で設定してください');
+  validatePasswordLength(password, STUDENT_PASSWORD_MIN_LENGTH);
+
+  if (!isRegistrationOpen(getSettingsMap())) {
+    throw new Error('いまはパスワードの登録を受け付けていません。先生に「登録受付」を始めてもらってください。');
   }
 
   const bucket = 'studentRegister_' + name;
   checkRateLimit(bucket);
 
-  const sheet = getSheet(SHEET_ROSTER);
+  const sheet = ensureRosterIds();
   const data = sheet.getDataRange().getValues();
   const headers = data[0];
   const pwCol = headers.indexOf('パスワード');
@@ -537,20 +1036,17 @@ function actionRegisterStudentPassword(params) {
   }
 
   const existing = data[rowIndex][pwCol];
-  if (existing && String(existing).trim()) {
+  if (hasPasswordValue(existing)) {
     throw new Error('すでにパスワードが設定されています。ログインからお試しください。');
   }
 
-  sheet.getRange(rowIndex + 1, pwCol + 1).setValue(String(password));
+  sheet.getRange(rowIndex + 1, pwCol + 1).setValue(hashPassword(password));
   clearRateLimit(bucket);
-  const identifier = getStudentIdentifier({
-    '生徒名': data[rowIndex][headers.indexOf('生徒名')],
-    '出席番号': data[rowIndex][headers.indexOf('出席番号')],
-  });
+  const studentId = String(data[rowIndex][headers.indexOf('生徒ID')]);
   return {
-    studentName: identifier,
+    studentName: name,
     lessons: getLessonsList('student'),
-    records: getMyRecordsList(identifier),
+    records: getMyRecordsList(studentId),
   };
 }
 
@@ -559,33 +1055,11 @@ function actionStudentLogin(params) {
   checkStudentToken(params);
   const name = params.name && String(params.name).trim();
   if (!name) throw new Error('名前を選んでください');
-  if (!params.password) throw new Error('パスワードを入力してください');
-
-  const bucket = 'studentLogin_' + name;
-  const MAX_ATTEMPTS = 6;
-  const LOCK_SECONDS = 300; // 5分
-
-  checkRateLimit(bucket);
-
-  const objs = sheetToObjects(getSheet(SHEET_ROSTER));
-  const match = objs.find((o) => getStudentIdentifier(o) === name);
-  if (!match) throw new Error('名簿に見つかりません');
-
-  const storedPw = match['パスワード'];
-  if (!storedPw || !String(storedPw).trim()) {
-    throw new Error('まだパスワードが設定されていません。先にパスワード登録を行ってください。');
-  }
-  if (String(params.password) !== String(storedPw)) {
-    recordFailedAttempt(bucket, MAX_ATTEMPTS, LOCK_SECONDS);
-    throw new Error('パスワードが正しくありません');
-  }
-
-  clearRateLimit(bucket);
-  const identifier = getStudentIdentifier(match);
+  const entry = verifyStudentLogin(name, params.password);
   return {
-    studentName: identifier,
+    studentName: entry.identifier,
     lessons: getLessonsList('student'),
-    records: getMyRecordsList(identifier),
+    records: getMyRecordsList(entry.id),
   };
 }
 
@@ -603,14 +1077,12 @@ function actionTeacherLogin(params) {
 // 教師の初回パスワード登録（パスワードが未設定のときだけ成功する）
 function actionRegisterTeacherPassword(params) {
   const password = params.password;
-  if (!password || String(password).length < 4) {
-    throw new Error('パスワードは4文字以上で設定してください');
-  }
+  validatePasswordLength(password, TEACHER_PASSWORD_MIN_LENGTH);
   const settings = getSettingsMap();
-  if (settings['教師パスワード'] && String(settings['教師パスワード']).trim()) {
+  if (hasPasswordValue(settings[SETTING_TEACHER_PASSWORD])) {
     throw new Error('すでにパスワードが設定されています。ログインからお試しください。');
   }
-  setSettingValue('教師パスワード', String(password));
+  setSettingValue(SETTING_TEACHER_PASSWORD, hashPassword(password));
   return {
     className: settings['クラス名'] || '',
     teacherName: settings['担任名'] || '',
@@ -623,19 +1095,39 @@ function actionRegisterTeacherPassword(params) {
 function actionUpdateTeacherSettings(params) {
   const settings = checkTeacherPassword(params);
   const updates = {};
-  if (params.teacherName !== undefined) updates['担任名'] = String(params.teacherName);
-  if (params.className !== undefined) updates['クラス名'] = String(params.className);
+  const result = { className: settings['クラス名'] || '', teacherName: settings['担任名'] || '' };
+  if (params.teacherName !== undefined) {
+    updates['担任名'] = toCellText(params.teacherName);
+    result.teacherName = String(params.teacherName);
+  }
+  if (params.className !== undefined) {
+    updates['クラス名'] = toCellText(params.className);
+    result.className = String(params.className);
+  }
   if (params.newPassword) {
-    if (String(params.newPassword).length < 4) {
-      throw new Error('パスワードは4文字以上で設定してください');
-    }
-    updates['教師パスワード'] = String(params.newPassword);
+    validatePasswordLength(params.newPassword, TEACHER_PASSWORD_MIN_LENGTH);
+    updates[SETTING_TEACHER_PASSWORD] = hashPassword(params.newPassword);
   }
   if (Object.keys(updates).length > 0) {
     setSettingValues(updates);
   }
-  const merged = Object.assign({}, settings, updates);
-  return { className: merged['クラス名'] || '', teacherName: merged['担任名'] || '' };
+  return result;
+}
+
+// 生徒のパスワード登録受付の状態を返す（教師のみ）
+function actionGetRegistrationStatus(params) {
+  const settings = checkTeacherPassword(params);
+  const open = isRegistrationOpen(settings);
+  return { open: open, closesAt: open ? getRegistrationUntil(settings) : 0 };
+}
+
+// 生徒のパスワード登録受付を開始・終了する（教師のみ。開始から一定時間で自動終了）
+function actionSetRegistrationOpen(params) {
+  checkTeacherPassword(params);
+  const open = isTrue(params.open);
+  const closesAt = open ? new Date().getTime() + REGISTRATION_WINDOW_MINUTES * 60 * 1000 : 0;
+  setSettingValue(SETTING_REGISTRATION_UNTIL, closesAt ? closesAt : '');
+  return { open: open, closesAt: closesAt };
 }
 
 // 授業一覧の中身を組み立てる（teacher は全件、それ以外は公開済みのみ）
@@ -688,10 +1180,10 @@ function actionCreateLesson(params) {
   sheet.appendRow([
     lessonId,
     params.date || formatDate(new Date()),
-    params.title,
-    params.question,
+    toCellText(params.title),
+    toCellText(params.question),
     published,
-    params.theme || '',
+    toCellText(params.theme || ''),
     false,
     false,
   ]);
@@ -727,7 +1219,7 @@ function actionSetLessonTheme(params) {
   const themeCol = data[0].indexOf('テーマ');
   for (let i = 1; i < data.length; i++) {
     if (String(data[i][0]) === String(params.lessonId)) {
-      sheet.getRange(i + 1, themeCol + 1).setValue(theme);
+      sheet.getRange(i + 1, themeCol + 1).setValue(toCellText(theme));
       return {};
     }
   }
@@ -785,7 +1277,7 @@ function actionRestoreLesson(params) {
   throw new Error('対象の授業が見つかりません');
 }
 
-// 授業をスプレッドシートから完全に削除する（元に戻せない・教師のみ。生徒の回答データは「回答」シートに残る）
+// 授業をスプレッドシートから完全に削除する（元に戻せない・教師のみ。その授業への生徒の回答も削除する）
 function actionPurgeLesson(params) {
   checkTeacherPassword(params);
   if (!params.lessonId) throw new Error('授業IDが必要です');
@@ -794,10 +1286,41 @@ function actionPurgeLesson(params) {
   for (let i = 1; i < data.length; i++) {
     if (String(data[i][0]) === String(params.lessonId)) {
       sheet.deleteRow(i + 1);
-      return {};
+      const deletedResponses = deleteResponsesForLesson(params.lessonId);
+      return { deletedResponses: deletedResponses };
     }
   }
   throw new Error('対象の授業が見つかりません');
+}
+
+// 指定した授業への回答行をすべて削除し、削除した件数を返す
+function deleteResponsesForLesson(lessonId) {
+  const lessonCol = ensureResponseColumns()['授業ID'];
+  const sheet = getSheet(SHEET_RESPONSES);
+  const data = sheet.getDataRange().getValues();
+  const rowNumbers = [];
+  for (let i = 1; i < data.length; i++) {
+    if (String(data[i][lessonCol]) === String(lessonId)) rowNumbers.push(i + 1);
+  }
+  let end = rowNumbers.length - 1;
+  while (end >= 0) {
+    let start = end;
+    while (start > 0 && rowNumbers[start - 1] === rowNumbers[start] - 1) start--;
+    sheet.deleteRows(rowNumbers[start], end - start + 1);
+    end = start - 1;
+  }
+  return rowNumbers.length;
+}
+
+function countResponsesByLesson() {
+  const counts = {};
+  const lessonCol = ensureResponseColumns()['授業ID'];
+  const data = getSheet(SHEET_RESPONSES).getDataRange().getValues();
+  for (let i = 1; i < data.length; i++) {
+    const id = String(data[i][lessonCol]);
+    counts[id] = (counts[id] || 0) + 1;
+  }
+  return counts;
 }
 
 // 削除済み（論理削除）の授業一覧を返す（教師のみ）
@@ -807,6 +1330,7 @@ function actionGetDeletedLessons(params) {
   ensureLessonFavoriteColumn();
   ensureLessonDeletedColumn();
   const objs = sheetToObjects(getSheet(SHEET_LESSONS));
+  const responseCounts = countResponsesByLesson();
   const lessons = objs
     .filter((o) => isTrue(o['削除済み']))
     .map((o) => ({
@@ -817,6 +1341,7 @@ function actionGetDeletedLessons(params) {
       published: isTrue(o['公開']),
       theme: o['テーマ'] || '',
       favorite: isTrue(o['お気に入り']),
+      responseCount: responseCounts[String(o['授業ID'])] || 0,
     }));
   lessons.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
   return { lessons: lessons };
@@ -838,7 +1363,7 @@ function actionAddTheme(params) {
   if (themes.indexOf(name) !== -1) {
     throw new Error('同じテーマが既に登録されています');
   }
-  ensureThemeSheet().appendRow([name]);
+  ensureThemeSheet().appendRow([toCellText(name)]);
   return { themes: getThemeList() };
 }
 
@@ -869,28 +1394,37 @@ function actionRemoveTheme(params) {
 // 生徒が「ふりかえり」を提出（既存があれば上書き更新）
 function actionSubmitReflection(params) {
   checkStudentToken(params);
-  if (!params.studentName) throw new Error('生徒名が必要です');
+  const entry = checkStudentPassword(params);
   if (!params.lessonId) throw new Error('授業IDが必要です');
 
+  const cols = ensureResponseColumns();
   const sheet = getSheet(SHEET_RESPONSES);
   const data = sheet.getDataRange().getValues();
   const now = new Date();
 
   for (let i = 1; i < data.length; i++) {
     if (
-      String(data[i][1]) === String(params.lessonId) &&
-      String(data[i][2]) === String(params.studentName)
+      String(data[i][cols['授業ID']]) === String(params.lessonId) &&
+      String(data[i][cols['生徒ID']]) === entry.id
     ) {
-      sheet.getRange(i + 1, 4).setValue(params.text || '');
-      sheet.getRange(i + 1, 5).setValue(now);
+      sheet.getRange(i + 1, cols['回答内容'] + 1).setValue(toCellText(params.text || ''));
+      sheet.getRange(i + 1, cols['提出日時'] + 1).setValue(now);
       return { updated: true };
     }
   }
 
-  const responseId = 'R' + now.getTime();
-  sheet.appendRow([
-    responseId, params.lessonId, params.studentName, params.text || '', now, '', '', '', false,
-  ]);
+  const row = [];
+  for (let c = 0; c < cols.width; c++) row.push('');
+  row[cols['回答ID']] = 'R' + now.getTime() + '_' + entry.id.slice(-6);
+  row[cols['授業ID']] = params.lessonId;
+  row[cols['授業タイトル']] = toCellText(findLessonTitle(params.lessonId));
+  row[cols['出席番号']] = toCellText(entry.number);
+  row[cols['生徒名']] = toCellText(entry.name);
+  row[cols['回答内容']] = toCellText(params.text || '');
+  row[cols['提出日時']] = now;
+  row[cols['いいね']] = false;
+  row[cols['生徒ID']] = entry.id;
+  sheet.appendRow(row);
   return { created: true };
 }
 
@@ -899,22 +1433,21 @@ function actionGetResponsesForLesson(params) {
   checkTeacherPassword(params);
   if (!params.lessonId) throw new Error('授業IDが必要です');
 
+  ensureResponseStudentIdColumn();
   const respObjs = sheetToObjects(getSheet(SHEET_RESPONSES)).filter(
     (o) => String(o['授業ID']) === String(params.lessonId)
   );
-  const rosterNames = sheetToObjects(getSheet(SHEET_ROSTER))
-    .map((o) => getStudentIdentifier(o))
-    .filter((n) => !!n);
+  const roster = getRosterEntries();
 
-  const byName = {};
+  const byId = {};
   respObjs.forEach((o) => {
-    byName[o['生徒名']] = o;
+    byId[String(o['生徒ID'] || '')] = o;
   });
 
-  const responses = rosterNames.map((name) => {
-    const r = byName[name];
+  const responses = roster.map((entry) => {
+    const r = byId[entry.id];
     return {
-      studentName: name,
+      studentName: entry.identifier,
       submitted: !!r,
       text: r ? r['回答内容'] || '' : '',
       submittedAt: r ? formatDateTime(r['提出日時']) : '',
@@ -946,19 +1479,23 @@ function actionSaveComment(params) {
   }
   const liked = isTrue(params.liked);
 
+  const entry = findRosterEntry(String(params.studentName).trim());
+  if (!entry) throw new Error('名簿に見つかりません');
+
+  const cols = ensureResponseColumns();
   const sheet = getSheet(SHEET_RESPONSES);
   const data = sheet.getDataRange().getValues();
   const now = new Date();
 
   for (let i = 1; i < data.length; i++) {
     if (
-      String(data[i][1]) === String(params.lessonId) &&
-      String(data[i][2]) === String(params.studentName)
+      String(data[i][cols['授業ID']]) === String(params.lessonId) &&
+      String(data[i][cols['生徒ID']]) === entry.id
     ) {
-      sheet.getRange(i + 1, 6).setValue(params.comment || '');
-      sheet.getRange(i + 1, 7).setValue(now);
-      sheet.getRange(i + 1, 8).setValue(rating);
-      sheet.getRange(i + 1, 9).setValue(liked);
+      sheet.getRange(i + 1, cols['教師コメント'] + 1).setValue(toCellText(params.comment || ''));
+      sheet.getRange(i + 1, cols['コメント日時'] + 1).setValue(now);
+      sheet.getRange(i + 1, cols['評価'] + 1).setValue(rating);
+      sheet.getRange(i + 1, cols['いいね'] + 1).setValue(liked);
       return {};
     }
   }
@@ -967,9 +1504,11 @@ function actionSaveComment(params) {
 
 // 生徒の過去の記録（ふりかえり＋先生のコメント等）の中身を組み立てる
 // 削除済み（論理削除）の授業に紐づく回答は除外する
-function getMyRecordsList(studentName) {
+function getMyRecordsList(studentId) {
+  if (!studentId) return [];
+  ensureResponseStudentIdColumn();
   const respObjs = sheetToObjects(getSheet(SHEET_RESPONSES)).filter(
-    (o) => o['生徒名'] === studentName
+    (o) => String(o['生徒ID'] || '') === String(studentId)
   );
   const lessonObjs = sheetToObjects(getSheet(SHEET_LESSONS));
   const lessonMap = {};
@@ -1010,8 +1549,8 @@ function getMyRecordsList(studentName) {
 // 生徒が自分の過去の記録（ふりかえり＋先生のコメント等）を見る
 function actionGetMyRecords(params) {
   checkStudentToken(params);
-  if (!params.studentName) throw new Error('生徒名が必要です');
-  return { records: getMyRecordsList(params.studentName) };
+  const entry = checkStudentPassword(params);
+  return { records: getMyRecordsList(entry.id) };
 }
 
 // 特定の生徒の全回答履歴をまとめて返す（テーマ別タブはフロント側で振り分ける・教師のみ）
@@ -1019,8 +1558,10 @@ function actionGetAllResponsesForStudent(params) {
   checkTeacherPassword(params);
   const studentName = params.studentName && String(params.studentName).trim();
   if (!studentName) throw new Error('生徒名が必要です');
+  const entry = findRosterEntry(studentName);
+  if (!entry) throw new Error('名簿に見つかりません');
   ensureLessonThemeColumn();
-  return { records: getMyRecordsList(studentName) };
+  return { records: getMyRecordsList(entry.id) };
 }
 
 // 生徒用トークンが既に発行済みかどうかを確認する（教師のみ・新規発行はしない）
@@ -1035,8 +1576,11 @@ function actionGetThemeEvaluationSummary(params) {
   checkTeacherPassword(params);
   const studentName = params.studentName && String(params.studentName).trim();
   if (!studentName) throw new Error('生徒名が必要です');
+  const entry = findRosterEntry(studentName);
+  if (!entry) throw new Error('名簿に見つかりません');
 
   ensureLessonThemeColumn();
+  ensureResponseStudentIdColumn();
   const lessonObjs = sheetToObjects(getSheet(SHEET_LESSONS));
   const themeByLessonId = {};
   const usedThemes = [];
@@ -1050,7 +1594,7 @@ function actionGetThemeEvaluationSummary(params) {
   const sums = {};
   const counts = {};
   sheetToObjects(getSheet(SHEET_RESPONSES))
-    .filter((o) => o['生徒名'] === studentName)
+    .filter((o) => String(o['生徒ID'] || '') === entry.id)
     .forEach((o) => {
       const theme = themeByLessonId[String(o['授業ID'])];
       if (!theme) return;
@@ -1100,19 +1644,16 @@ function actionGetStudentToken(params) {
 // 名簿の一覧（パスワードの値そのものは返さず、設定済みかどうかだけ返す）
 function actionGetRosterAdmin(params) {
   checkTeacherPassword(params);
-  const objs = sheetToObjects(getSheet(SHEET_ROSTER));
-  const roster = objs
-    .map((o) => ({
-      number: o['出席番号'] !== undefined && o['出席番号'] !== null ? String(o['出席番号']) : '',
-      name: getStudentIdentifier(o),
-      hasName: !!(o['生徒名'] && String(o['生徒名']).trim()),
-      hasPassword: !!(o['パスワード'] && String(o['パスワード']).trim()),
-    }))
-    .filter((s) => !!s.name);
+  const roster = getRosterEntries().map((e) => ({
+    number: e.number,
+    name: e.identifier,
+    hasName: e.hasName,
+    hasPassword: hasPasswordValue(e.password),
+  }));
   return { roster: roster };
 }
 
-// 生徒を名簿に追加する（パスワードは空のまま＝本人が初回ログイン時に設定。
+// 生徒を名簿に追加する（パスワードは空のまま＝本人が登録受付中に初回ログインして設定。
 // 生徒名を空にして出席番号だけで登録することもできる）
 function actionAddStudent(params) {
   checkTeacherPassword(params);
@@ -1122,7 +1663,7 @@ function actionAddStudent(params) {
     throw new Error('生徒名か出席番号のどちらかを入力してください');
   }
 
-  const sheet = getSheet(SHEET_ROSTER);
+  const sheet = ensureRosterIds();
   const data = sheet.getDataRange().getValues();
   const headers = data[0];
   const identifier = getStudentIdentifier({ '生徒名': name, '出席番号': number });
@@ -1131,11 +1672,16 @@ function actionAddStudent(params) {
     throw new Error('同じ生徒（名前または出席番号）が既に登録されています');
   }
 
-  sheet.appendRow([number || '', name || '', '']);
+  const row = headers.map(() => '');
+  row[headers.indexOf('出席番号')] = toCellText(number || '');
+  row[headers.indexOf('生徒名')] = toCellText(name || '');
+  row[headers.indexOf('生徒ID')] = newStudentId();
+  sheet.appendRow(row);
   return {};
 }
 
-// 生徒を名簿から削除する（過去の回答データ自体は「回答」シートに残る）
+// 生徒を名簿から削除する（過去の回答データは「回答」シートに残るが、
+// 生徒IDで紐づけているため、同じ名前で新しく登録した生徒には表示されない）
 function actionRemoveStudent(params) {
   checkTeacherPassword(params);
   const name = params.name && String(params.name).trim();
@@ -1151,7 +1697,7 @@ function actionRemoveStudent(params) {
   return {};
 }
 
-// 教師がパスワードをリセットする（空にする＝次回ログイン時に本人が再登録）
+// 教師がパスワードをリセットする（空にする＝登録受付中に本人が再登録）
 function actionResetStudentPassword(params) {
   checkTeacherPassword(params);
   const name = params.name && String(params.name).trim();
@@ -1176,9 +1722,7 @@ function actionSetStudentPassword(params) {
   const name = params.name && String(params.name).trim();
   if (!name) throw new Error('生徒名が必要です');
   const newPassword = params.newPassword;
-  if (!newPassword || String(newPassword).length < 4) {
-    throw new Error('パスワードは4文字以上で設定してください');
-  }
+  validatePasswordLength(newPassword, STUDENT_PASSWORD_MIN_LENGTH);
 
   const sheet = getSheet(SHEET_ROSTER);
   const data = sheet.getDataRange().getValues();
@@ -1187,7 +1731,7 @@ function actionSetStudentPassword(params) {
   const rowIndex = findRosterRowIndex(data, headers, name);
   if (rowIndex === -1) throw new Error('名簿に見つかりません');
 
-  sheet.getRange(rowIndex + 1, pwCol + 1).setValue(String(newPassword));
+  sheet.getRange(rowIndex + 1, pwCol + 1).setValue(hashPassword(newPassword));
   clearRateLimit('studentLogin_' + name);
   return {};
 }
