@@ -407,7 +407,9 @@
     align-items:center;
     justify-content:center;
     gap:12px;
-    z-index:80;
+    /* 小窓（.modal-overlay：z-index 90）より手前に出す。
+       先生の「初回ログイン」小窓の上でも読み込み中が見えるようにするため */
+    z-index:95;
   }
   .spinner{
     width:40px;
@@ -416,6 +418,17 @@
     border-top-color:var(--gold);
     border-radius:50%;
     animation:spin .8s linear infinite;
+  }
+  /* 下の文字と重なって読みにくくならないよう、白い札の上に表示する */
+  .loading-box{
+    background:var(--card);
+    border-radius:14px;
+    padding:18px 28px;
+    box-shadow:0 10px 30px -12px rgba(0,0,0,0.35);
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    gap:10px;
   }
   .loading-overlay .loading-text{
     font-size:13.5px;
@@ -1530,7 +1543,7 @@
   function renderLoadingOverlay(){
     const modalHandlesOwnLoading = state.showThemeFilterModal || state.showThemeSummaryModal || state.showDeletedLessonsModal;
     document.getElementById('loading-root').innerHTML = (state.busy && !modalHandlesOwnLoading)
-      ? `<div class="loading-overlay"><div class="spinner"></div><div class="loading-text">読み込み中…</div></div>`
+      ? `<div class="loading-overlay"><div class="loading-box"><div class="spinner"></div><div class="loading-text">読み込み中…</div></div></div>`
       : '';
   }
 
