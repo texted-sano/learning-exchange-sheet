@@ -448,6 +448,8 @@
   }
   .modal-card h3{ font-size:17px; color:var(--navy); }
   .modal-card.wide{ max-width:600px; max-height:85vh; overflow-y:auto; }
+  /* 使い方モーダル：画面幅を広く使い、項目は上から順に1列で並べる */
+  .modal-card.wide.help-modal{ max-width:1200px; max-height:88vh; padding:28px 32px; }
 
   .theme-chip{
     display:inline-flex;
@@ -530,6 +532,7 @@
           heading: 'はじめに準備すること',
           items: [
             '「生徒管理」タブで、生徒を追加します（名前を空欄にすると出席番号だけで管理できます）。',
+            'まとめて登録したいときは、スプレッドシートの「名簿」シートに、A列「出席番号」とB列「生徒名」を2行目から入力（または貼り付け）してください。「パスワード」と「生徒ID」の列は空欄のままにします（生徒IDは自動で付きます）。同じ名前の生徒が2人いる場合は、名前を区別できるようにしてください。',
             '「生徒用の接続コード」で接続コードを発行し、「コピーする」で生徒に配ります。',
             '「生徒のパスワード登録受付」で「受付を始める」を押すと、生徒が自分のパスワードを決められるようになります。受付は' + REGISTRATION_WINDOW_MINUTES + '分たつと自動で終わります。授業中など、先生が見ている時間に行ってください。',
           ],
@@ -2001,6 +2004,7 @@
           <input id="newStudentName" type="text" placeholder="例：山田 太郎（空欄可）">
         </div>
         <button class="primary-btn" onclick="handleAddStudent()" ${state.busy?'disabled':''}>追加する</button>
+        <p class="muted" style="font-size:12.5px;margin-top:10px;">クラス全員をまとめて登録するときは、スプレッドシートの「名簿」シートに出席番号（A列）と生徒名（B列）を2行目から貼り付けてください。パスワードと生徒IDの列は空欄のままで大丈夫です。貼り付けたあと、この画面を開き直すと一覧に表示されます。</p>
       </div>
       ${state.rosterAdmin.length === 0 ? '<div class="empty-state">名簿に生徒が登録されていません。</div>' : state.rosterAdmin.map((s, idx) => `
         <div class="card roster-row">
@@ -2136,7 +2140,7 @@
     const help = HELP_CONTENT[role];
     return `
       <div class="modal-overlay top-aligned" onclick="if(event.target===this) closeHelpModal()">
-        <div class="modal-card wide">
+        <div class="modal-card wide help-modal">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
             <h3>${escapeHtml(help.title)}</h3>
             <button class="link-btn" onclick="closeHelpModal()">閉じる</button>
