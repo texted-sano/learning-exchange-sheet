@@ -61,6 +61,10 @@ const REGISTRATION_WINDOW_MINUTES = 60;
 const WRITE_LOCK_TIMEOUT_MS = 10000;
 const TEACHER_LOGIN_BUCKET = 'teacherLogin';
 
+// この実行（1回のリクエスト）がすでに持っているスクリプトロック。
+// 書き込み系の処理の中から ensureRosterIds が呼ばれたとき、二重に取らないために使う
+let HELD_LOCK = null;
+
 const WRITE_ACTIONS = [
   'registerStudentPassword', 'registerTeacherPassword', 'updateTeacherSettings',
   'getStudentToken', 'setRegistrationOpen',
@@ -450,12 +454,14 @@ function handleRequest(e) {
       if (!lock.tryLock(WRITE_LOCK_TIMEOUT_MS)) {
         throw new Error('ただいま混み合っています。少し待ってから、もう一度お試しください。');
       }
+      HELD_LOCK = lock;
     }
 
     try {
       result = dispatchAction(action, params);
     } finally {
       if (lock) lock.releaseLock();
+      HELD_LOCK = null;
     }
 
     return jsonOutput(Object.assign({ ok: true }, result));
@@ -881,8 +887,45 @@ function newStudentId() {
 }
 
 // 名簿シートに「生徒ID」列が無ければ追加し、IDが空の生徒にIDを振る
+// （シートに直接貼り付けた生徒など）。
+// 読み込み系の処理からも呼ばれるため、IDを付ける必要があるときだけ
+// スクリプトロックを取り、ロックの中で名簿を読み直してから書き込む。
+// こうしないと、貼り付け直後に大勢が同時に開いたとき、同じ生徒に
+// 別々のIDが付け直され、その間の提出が見えなくなるおそれがある。
 function ensureRosterIds() {
   const sheet = getSheet(SHEET_ROSTER);
+  if (!rosterNeedsIds(sheet)) return sheet;
+
+  let lock = null;
+  if (!HELD_LOCK) {
+    lock = LockService.getScriptLock();
+    if (!lock.tryLock(WRITE_LOCK_TIMEOUT_MS)) {
+      throw new Error('ただいま混み合っています。少し待ってから、もう一度お試しください。');
+    }
+  }
+  try {
+    assignMissingRosterIds(sheet);
+  } finally {
+    if (lock) lock.releaseLock();
+  }
+  return sheet;
+}
+
+// 「生徒ID」列が無い、またはIDが空の生徒がいるかどうか
+function rosterNeedsIds(sheet) {
+  const data = sheet.getDataRange().getValues();
+  const headers = data[0];
+  const idCol = headers.indexOf('生徒ID');
+  if (idCol === -1) return true;
+  for (let i = 1; i < data.length; i++) {
+    const id = data[i][idCol] !== undefined ? String(data[i][idCol]).trim() : '';
+    if (!id && rosterRowIdentifier(data[i], headers)) return true;
+  }
+  return false;
+}
+
+// ロックを持った状態で呼ぶ：名簿を読み直し、IDが空の生徒にだけIDを振る
+function assignMissingRosterIds(sheet) {
   const lastCol = Math.max(sheet.getLastColumn(), 1);
   const header = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
   let idCol = header.indexOf('生徒ID');
@@ -897,11 +940,7 @@ function ensureRosterIds() {
   const idColumn = [];
   for (let i = 1; i < data.length; i++) {
     let id = data[i][idCol] !== undefined ? String(data[i][idCol]).trim() : '';
-    const identifier = getStudentIdentifier({
-      '生徒名': data[i][headers.indexOf('生徒名')],
-      '出席番号': data[i][headers.indexOf('出席番号')],
-    });
-    if (!id && identifier) {
+    if (!id && rosterRowIdentifier(data[i], headers)) {
       id = newStudentId();
       changed = true;
     }
@@ -910,7 +949,28 @@ function ensureRosterIds() {
   if (changed) {
     sheet.getRange(2, idCol + 1, idColumn.length, 1).setValues(idColumn);
   }
-  return sheet;
+}
+
+function rosterRowIdentifier(row, headers) {
+  return getStudentIdentifier({
+    '生徒名': row[headers.indexOf('生徒名')],
+    '出席番号': row[headers.indexOf('出席番号')],
+  });
+}
+
+// 名簿の中で、同じ識別子（同じ名前、または名前が空で同じ出席番号）が
+// 2人以上いるものの一覧を返す
+function findDuplicateIdentifiers(entries) {
+  const counts = {};
+  entries.forEach((e) => (counts[e.identifier] = (counts[e.identifier] || 0) + 1));
+  return Object.keys(counts).filter((k) => counts[k] > 1);
+}
+
+function duplicateRosterError(identifier) {
+  return new Error(
+    '名簿に「' + identifier + '」が2人以上登録されています。' +
+    '記録が混ざらないよう、先生が名簿を直すまでこの名前では使えません。先生に伝えてください。'
+  );
 }
 
 function getRosterEntries() {
@@ -927,8 +987,12 @@ function getRosterEntries() {
     .filter((e) => !!e.identifier);
 }
 
+// 名簿から1人を探す。同じ識別子が2人以上いるときは、記録が混ざらないよう
+// エラーにする（シートに直接入力した場合は重複チェックが働かないため）
 function findRosterEntry(identifier) {
-  return getRosterEntries().find((e) => e.identifier === identifier) || null;
+  const matches = getRosterEntries().filter((e) => e.identifier === identifier);
+  if (matches.length > 1) throw duplicateRosterError(identifier);
+  return matches[0] || null;
 }
 
 // ----- 回答（生徒ID列） -----
@@ -1028,6 +1092,9 @@ function actionRegisterStudentPassword(params) {
   const headers = data[0];
   const pwCol = headers.indexOf('パスワード');
   if (pwCol === -1) throw new Error('名簿シートに「パスワード」列がありません');
+
+  const sameCount = data.slice(1).filter((row) => rosterRowIdentifier(row, headers) === name).length;
+  if (sameCount > 1) throw duplicateRosterError(name);
 
   const rowIndex = findRosterRowIndex(data, headers, name);
   if (rowIndex === -1) {
@@ -1644,13 +1711,15 @@ function actionGetStudentToken(params) {
 // 名簿の一覧（パスワードの値そのものは返さず、設定済みかどうかだけ返す）
 function actionGetRosterAdmin(params) {
   checkTeacherPassword(params);
-  const roster = getRosterEntries().map((e) => ({
+  const entries = getRosterEntries();
+  const roster = entries.map((e) => ({
     number: e.number,
     name: e.identifier,
     hasName: e.hasName,
     hasPassword: hasPasswordValue(e.password),
   }));
-  return { roster: roster };
+  // 同じ名前（または同じ出席番号）の重複。先生の画面に警告を出すために返す
+  return { roster: roster, duplicates: findDuplicateIdentifiers(entries) };
 }
 
 // 生徒を名簿に追加する（パスワードは空のまま＝本人が登録受付中に初回ログインして設定。

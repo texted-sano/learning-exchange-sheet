@@ -651,6 +651,7 @@
     expandedRecords: {},
     records: [],
     rosterAdmin: [],
+    rosterDuplicates: [],   // 名簿の中で同じ名前（または同じ出席番号）が2人以上いるもの
     settingPasswordFor: null,
 
     themes: [],
@@ -997,7 +998,10 @@
         apiCall('getStudentTokenStatus', { password: state.teacherPassword }),
         apiCall('getRegistrationStatus', { password: state.teacherPassword }),
       ]);
-      if(rosterRes.status === 'fulfilled') state.rosterAdmin = rosterRes.value.roster || [];
+      if(rosterRes.status === 'fulfilled'){
+        state.rosterAdmin = rosterRes.value.roster || [];
+        state.rosterDuplicates = rosterRes.value.duplicates || [];
+      }
       if(themesRes.status === 'fulfilled') state.themes = themesRes.value.themes || [];
       if(tokenRes.status === 'fulfilled') state.teacherIssuedToken = tokenRes.value.token || '';
       if(registrationRes.status === 'fulfilled') applyRegistrationStatus(registrationRes.value);
@@ -1989,8 +1993,23 @@
     `;
   }
 
+  // 名簿に同じ名前（または同じ出席番号）が2人以上いるときの警告
+  function renderRosterDuplicateWarning(){
+    if(!state.rosterDuplicates || state.rosterDuplicates.length === 0) return '';
+    return `
+      <div class="card" style="border:2px solid var(--danger);">
+        <h2 style="font-size:16px;color:var(--danger);">名簿に同じ名前の生徒がいます</h2>
+        <p style="font-size:13.5px;line-height:1.7;margin-top:6px;">
+          次の名前（または出席番号）が2人以上登録されています：<strong>${state.rosterDuplicates.map(escapeHtml).join('、')}</strong><br>
+          記録が混ざらないよう、直すまでこの名前の生徒はログインできません。スプレッドシートの「名簿」シートで、「山田 太郎A」のように区別できる名前に直してから、この画面を開き直してください。
+        </p>
+      </div>
+    `;
+  }
+
   function renderStudentAdmin(){
     return `
+      ${renderRosterDuplicateWarning()}
       ${renderStudentUrlCard()}
       ${renderRegistrationCard()}
       <div class="card">
